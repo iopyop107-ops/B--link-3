@@ -32,6 +32,7 @@ import org.blink.app.capture.H264SurfaceDecoder
 import org.blink.app.capture.AacAudioDecoder
 import org.blink.app.capture.NativeVideoReceiver
 import org.blink.app.capture.RemoteTouchProtocol
+import org.blink.app.capture.RemoteTouchCoordinates
 import java.net.Inet4Address
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
