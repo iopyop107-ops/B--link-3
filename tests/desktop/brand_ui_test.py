@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[2]
 APP = (ROOT / "desktop/app.py").read_text(encoding="utf-8")
 TREE = ast.parse(APP)
 
-assert 'APP_VERSION = "0.9.0-dev"' in APP
+assert 'APP_VERSION = "0.9.1-dev"' in APP
 assert 'B-Link Nova · Desktop' in APP and 'B-LINK NOVA' in APP
 assert 'def _make_scrollable_page' in APP
 assert 'self.screen_tab_shell, self.screen_tab' in APP

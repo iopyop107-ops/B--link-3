@@ -1,6 +1,16 @@
-# B-Link Nova (0.9.0 visual refresh development snapshot)
+# B-Link Nova (0.9.1 stability-fixes development snapshot)
 
-B-Link Nova is the refreshed product identity for the B-Link offline-first, encrypted local-network screen-streaming project. The current core is C++17 over IPv4 UDP, with Noise-based code pairing and authenticated encrypted records. The Android capture path performs pairing on a dedicated setup worker and reports connection/capture state back to the UI. The Android source now contains MediaProjection + MediaCodec H.264 sender and receiver paths that share the same C++ Noise/BLP transport through JNI. The project remains an engineering prototype. The 0.4.2 baseline was previously built as a debug APK and exercised between two Android phones; the current 0.9.0-dev source still requires a fresh Android build and repeat device testing. Broad device-matrix, wireless and long-duration validation remain outstanding.
+B-Link Nova is the refreshed product identity for the B-Link offline-first, encrypted local-network screen-streaming project. The current core is C++17 over IPv4 UDP, with Noise-based code pairing and authenticated encrypted records. The Android capture path performs pairing on a dedicated setup worker and reports connection/capture state back to the UI. The Android source now contains MediaProjection + MediaCodec H.264 sender and receiver paths that share the same C++ Noise/BLP transport through JNI. The project remains an engineering prototype. The 0.4.2 baseline was previously built as a debug APK and exercised between two Android phones; the current 0.9.1-dev source requires a fresh Android build and repeat device testing. Broad device-matrix, wireless and long-duration validation remain outstanding.
+
+## 0.9.1 Android and desktop stability hardening
+
+- Android sender/receiver now apply one shared system-bar inset policy, declare RTL support, request notification permission once on Android 13+, and use an Arabic foreground notification with an app-open action and explicit stop action.
+- Sender UI restores the running capture state when reopened and persists quality selection immediately. A fresh request is not silently lost while an earlier capture is draining.
+- MediaProjection shutdown is observed through its callback; active capture uses a partial WakeLock that is released during teardown. Display changes trigger an encoder reconfiguration and resize of the existing VirtualDisplay.
+- Android receiver chooses an available UDP port in 47000–47100 and publishes the selected endpoint in QR/mDNS. Sender and receiver layout margins use a single dp conversion.
+- The Android CI now runs source-contract checks before building the debug APK. Desktop CI installs the real Arabic shaping dependencies and tests them instead of substituting mock modules.
+
+**Validation boundary:** local source-contract and host regression tests are not a substitute for an Android Gradle/APK build or two physical devices. Windows/macOS desktop builds and native Arabic-layout execution must be confirmed by their CI jobs; no physical-device result is implied by this source snapshot.
 
 ## Build and test the C++ core (Linux)
 
@@ -80,7 +90,7 @@ A first desktop GUI is now included in `desktop/`. It is a Python/Tkinter front 
 - `desktop/app.py` provides a guided screen-sharing UI, QR display with the same `blink://pair` v1 payload as Android, mDNS/DNS-SD discovery, file transfer between desktop peers, and process management for FFmpeg. The desktop video receiver rotates its short-lived pairing code every ten minutes and refreshes the visible QR without closing an existing authenticated media session. The receiver can also accept authenticated mouse, touch, keyboard and system-navigation control frames over the same established encrypted session.
 - `video-live-send` reads H.264 Annex-B from stdin incrementally and transmits completed access units over encrypted UDP without buffering a full recording first.
 - `video-receive <port> -` streams authenticated, reassembled H.264 bytes to stdout for a player pipeline. Logs and pairing details are sent to stderr in this mode. The desktop receiver responds to authenticated Ping with Pong so Android sender heartbeat checks remain active.
-- Android receiver now advertises `B-Link-Android-<model>`; Android discovery can select desktop DNS-SD endpoints as well as Android receivers. Android app version is `0.9.0-brand-refresh-dev` (versionCode 18).
+- Android receiver now advertises `B-Link-Android-<model>`; Android discovery can select desktop DNS-SD endpoints as well as Android receivers. Android app version is `0.9.1-stability-fixes-dev` (versionCode 19).
 
 Build/run the desktop front end with `desktop/run.sh` (Linux/macOS) or `desktop/run.bat` (Windows); detailed OS requirements and Android pairing steps are in `desktop/README.md`. Desktop discovery/QR require Python packages in `desktop/requirements.txt`.
 
@@ -89,10 +99,6 @@ Build/run the desktop front end with `desktop/run.sh` (Linux/macOS) or `desktop/
 Linux CMake compilation and an encrypted live H.264 loopback were tested in this workspace: a generated 320x180 stream was sent through `video-live-send`, received through `video-receive -`, and ffprobe found 45 H.264 frames. The incremental Annex-B reader unit test also passed. The Windows Winsock branch and macOS build were not run locally; a CI workflow has been added for Linux, macOS and Windows. A real camera/screen-sharing session between the desktop GUI and a physical Android phone remains unverified.
 
 The desktop preview includes an embedded full-screen phone viewer with mouse-to-touch mapping, scroll gestures, authenticated keyboard/system-navigation messages, and a latest-frame display queue. Keyboard text/key injection is limited by Android's IME model: the user must select the optional B-Link IME, and a focused text editor is required; arbitrary raw keyboard control in games/all apps is not available to an ordinary Android app. The desktop preview remains video-only (no Android AAC playback, desktop microphone/system-audio capture or desktop MP4 recording). File transfer is still desktop-to-desktop only, not to/from Android. Native Wayland capture is not implemented (Linux X11 is supported).
-
-## B-Link Setup Assistant
-
-`setup_assistant/` contains an independent Arabic/English wizard for checking and preparing B-Link Desktop on Windows 10/11 x64, Ubuntu/Debian Linux and macOS. Review [the user guide](docs/SETUP_ASSISTANT.md) for installing from platform-specific GitHub Actions artifacts, supported package sources, Android pairing and the validation boundaries. The [Setup Assistant workflow](.github/workflows/setup-assistant.yml) builds portable artifacts and checks them on each hosted OS; it does not publish a release or claim a physical-device install test.
 
 ## 0.6.x QR pairing, LAN discovery and smart reconnect
 
@@ -170,7 +176,7 @@ MediaCodec or wireless behaviour. See
 - Added a shared high-resolution app mark used by Android launcher icons, sender/receiver headers and the desktop app window/header.
 - Android home now shows two primary send/receive actions, a quick-start guide, clearer connection status and descriptive names for advanced settings.
 - Desktop pages are scrollable on smaller displays; quick actions open receive mode, nearby devices and file transfer; diagnostics are collapsed by default and can be expanded when needed.
-- Android package version is 0.9.0-brand-refresh-dev (versionCode 18). This remains a source-only development snapshot until a fresh APK build and real-device usability validation.
+- Android package version is 0.9.1-stability-fixes-dev (versionCode 19). This remains a source-only development snapshot until a fresh APK build and real-device usability validation.
 
 
 Desktop UI note: `desktop/requirements.txt` includes `arabic-reshaper` and `python-bidi` so Tkinter labels, dialogs, discovery names and logs render Arabic with proper shaping and right-to-left ordering. Use the platform run script to install the full runtime requirements.

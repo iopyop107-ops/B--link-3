@@ -44,7 +44,11 @@ jobs:
       - name: Install desktop dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake libsodium-dev ffmpeg python3-tk
+          sudo apt-get install -y build-essential cmake libsodium-dev ffmpeg python3-tk python3-venv
+          python3 -m venv desktop/ci-venv
+          desktop/ci-venv/bin/python -m pip install --upgrade pip
+          desktop/ci-venv/bin/python -m pip install -r desktop/requirements.txt
+          echo "$GITHUB_WORKSPACE/desktop/ci-venv/bin" >> "$GITHUB_PATH"
       - name: Configure and build
         run: |
           cmake -S desktop -B desktop/build -DCMAKE_BUILD_TYPE=Release
@@ -75,7 +79,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install dependencies
-        run: brew install cmake libsodium ffmpeg
+        run: brew install cmake libsodium ffmpeg python-tk
+      - name: Install real Python UI dependencies
+        run: |
+          python3 -m venv desktop/ci-venv
+          desktop/ci-venv/bin/python -m pip install --upgrade pip
+          desktop/ci-venv/bin/python -m pip install -r desktop/requirements.txt
+          echo "$GITHUB_WORKSPACE/desktop/ci-venv/bin" >> "$GITHUB_PATH"
       - name: Configure and build
         run: |
           cmake -S desktop -B desktop/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix libsodium)"
@@ -104,6 +114,13 @@ jobs:
       - uses: lukka/run-vcpkg@v11
         with:
           vcpkgJsonGlob: 'desktop/vcpkg.json'
+      - name: Install real Python UI dependencies
+        shell: pwsh
+        run: |
+          python -m venv desktop/ci-venv
+          desktop/ci-venv/Scripts/python -m pip install --upgrade pip
+          desktop/ci-venv/Scripts/python -m pip install -r desktop/requirements.txt
+          "$env:GITHUB_WORKSPACE\desktop\ci-venv\Scripts" >> $env:GITHUB_PATH
       - name: Configure
         shell: pwsh
         run: cmake -S desktop -B desktop/build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows -DCMAKE_BUILD_TYPE=Release

@@ -1,4 +1,4 @@
-# B-Link Nova Android — 0.9.0 development refresh
+# B-Link Nova Android — 0.9.1 stability-fixes development build
 
 The product-facing Android name and launcher artwork are now B-Link Nova. The package namespace and on-LAN protocol identifiers remain `org.blink.app`, `blink://pair`, and `_blink._udp.` for compatibility. This is a UI/branding refresh, not a claim of complete two-device validation.
 
@@ -6,7 +6,7 @@ The product-facing Android name and launcher artwork are now B-Link Nova. The pa
 
 ## 0.8.0 remote mouse and keyboard control
 
-The Android sender can now accept authenticated reverse-direction input while a phone-to-desktop stream is active. The desktop receiver embeds the H.264 picture in a Tk canvas and sends normalized mouse gestures, scroll swipes, keyboard/text messages and system-navigation actions through the already paired encrypted BLP session. The Android version is `0.9.0-brand-refresh-dev` (versionCode 18).
+The Android sender can now accept authenticated reverse-direction input while a phone-to-desktop stream is active. The desktop receiver embeds the H.264 picture in a Tk canvas and sends normalized mouse gestures, scroll swipes, keyboard/text messages and system-navigation actions through the already paired encrypted BLP session. The Android version is `0.9.1-stability-fixes-dev` (versionCode 19).
 
 Remote control is opt-in and disabled by default. The owner must accept the in-app consent and enable `RemoteControlAccessibilityService` in Android Accessibility settings. That service performs bounded touch gestures and supported global navigation actions; it does not inspect visible screen text or application content.
 
@@ -16,7 +16,7 @@ Desktop mouse input maps to the image rectangle (not the black letterbox bars), 
 
 The desktop viewer offers immersive full screen: F11 toggles the toolbar/window mode, Escape sends Android Back, and Shift+Escape exits full screen. The embedded viewer uses an FFmpeg H.264-to-MJPEG pipe and a one-frame latest-frame queue; this avoids a stale preview queue but uses extra CPU/copies compared with native SDL/Qt rendering.
 
-Validation in the development environment includes Python mouse mapping/cancel tests, keyboard framing tests, a Kotlin protocol test, a host Android Accessibility/IME stub test, Linux CMake compilation, and encrypted H.264 loopback. A real Android APK build, a physical phone-to-PC Wi-Fi control test, and Windows/macOS device testing remain outstanding.
+The 0.9.1 stability patch additionally restores sender-service state, serializes rapid restart requests, handles system projection termination and display rotation, and uses a short-lived foreground-capture WakeLock. Android Gradle/APK compilation and physical phone-to-PC Wi-Fi tests remain outstanding until the updated CI build and device checks succeed.
 
 ## 0.6.x QR pairing, LAN discovery and smart reconnect
 

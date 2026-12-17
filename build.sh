@@ -55,6 +55,7 @@ else
   echo "skip  real H.264 loopback test (ffmpeg/ffprobe not installed)"
 fi
 python3 -u tests/android/android_build_config_test.py
+python3 -u tests/android/android_stability_source_test.py
 # The live desktop Annex-B pipe parser is a small, dependency-free host test.
 g++ $FLAGS tests/unit/h264_stream_reader_test.cpp -o build/h264_stream_reader_test
 ./build/h264_stream_reader_test

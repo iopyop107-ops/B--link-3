@@ -519,7 +519,7 @@ class SetupEngine:
                 "<key>CFBundleIdentifier</key><string>org.blink.desktop</string>"
                 "<key>CFBundleName</key><string>B-Link Desktop</string>"
                 "<key>CFBundlePackageType</key><string>APPL</string>"
-                "<key>CFBundleVersion</key><string>0.9.0</string>"
+                "<key>CFBundleVersion</key><string>0.9.1</string>"
                 "</dict></plist>\n",
                 encoding="utf-8",
             )

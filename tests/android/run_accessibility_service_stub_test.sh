@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TMP="$(mktemp -d blink-accessibility-stubs.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
-mkdir -p "$TMP/android/accessibilityservice" "$TMP/android/graphics" "$TMP/android/os" "$TMP/android/util" "$TMP/android/view/accessibility" "$TMP/android/view" "$TMP/android/view/inputmethod" "$TMP/android/inputmethodservice" "$TMP/android/widget" "$TMP/android/content" "$TMP/test"
+mkdir -p "$TMP/android/accessibilityservice" "$TMP/android/graphics" "$TMP/android/os" "$TMP/android/content/res" "$TMP/android/util" "$TMP/android/view/accessibility" "$TMP/android/view" "$TMP/android/view/inputmethod" "$TMP/android/inputmethodservice" "$TMP/android/widget" "$TMP/android/content" "$TMP/test"
 cat > "$TMP/android/content/Intent.kt" <<'KOTLIN'
 package android.content
 class Intent
@@ -14,7 +14,15 @@ class AccessibilityEvent
 KOTLIN
 cat > "$TMP/android/content/Context.kt" <<'KOTLIN'
 package android.content
-open class Context
+import android.content.res.Resources
+open class Context {
+    val resources: Resources = Resources()
+}
+KOTLIN
+cat > "$TMP/android/content/res/Resources.kt" <<'KOTLIN'
+package android.content.res
+import android.util.DisplayMetrics
+class Resources { val displayMetrics = DisplayMetrics() }
 KOTLIN
 cat > "$TMP/android/view/View.kt" <<'KOTLIN'
 package android.view
@@ -63,6 +71,10 @@ open class TextView(context: Context) : View() {
 KOTLIN
 cat > "$TMP/android/graphics/Path.kt" <<'KOTLIN'
 package android.graphics
+class Rect(private val rectWidth: Int = 1080, private val rectHeight: Int = 2400) {
+    fun width(): Int = rectWidth
+    fun height(): Int = rectHeight
+}
 class Path {
     var startX = 0f; private set
     var startY = 0f; private set
@@ -74,7 +86,14 @@ class Path {
 KOTLIN
 cat > "$TMP/android/util/DisplayMetrics.kt" <<'KOTLIN'
 package android.util
-class DisplayMetrics { var widthPixels = 1080; var heightPixels = 2400 }
+class DisplayMetrics { var widthPixels = 1080; var heightPixels = 2400; var densityDpi = 440 }
+KOTLIN
+cat > "$TMP/android/os/Build.kt" <<'KOTLIN'
+package android.os
+object Build {
+    object VERSION { const val SDK_INT = 35 }
+    object VERSION_CODES { const val R = 30 }
+}
 KOTLIN
 cat > "$TMP/android/os/Looper.kt" <<'KOTLIN'
 package android.os
@@ -94,11 +113,14 @@ object SystemClock { private var time = 100L; @JvmStatic @Synchronized fun elaps
 KOTLIN
 cat > "$TMP/android/view/WindowManager.kt" <<'KOTLIN'
 package android.view
+import android.graphics.Rect
 import android.util.DisplayMetrics
 class WindowManager {
     val defaultDisplay = Display()
+    val maximumWindowMetrics = WindowMetrics()
     class Display { fun getRealMetrics(out: DisplayMetrics) { out.widthPixels = 1080; out.heightPixels = 2400 } }
 }
+class WindowMetrics { val bounds = Rect() }
 KOTLIN
 cat > "$TMP/android/accessibilityservice/GestureDescription.kt" <<'KOTLIN'
 package android.accessibilityservice
@@ -125,10 +147,11 @@ KOTLIN
 cat > "$TMP/android/accessibilityservice/AccessibilityService.kt" <<'KOTLIN'
 package android.accessibilityservice
 import android.content.Intent
+import android.content.Context
 import android.view.accessibility.AccessibilityEvent
 import android.view.WindowManager
 object GestureHarness { val dispatched = ArrayList<GestureDescription>() }
-open class AccessibilityService {
+open class AccessibilityService : Context() {
     companion object {
         const val WINDOW_SERVICE = "window"
         const val GLOBAL_ACTION_BACK = 1
@@ -240,6 +263,7 @@ KOTLIN
 kotlinc \
   "$TMP/android/content/Intent.kt" \
   "$TMP/android/content/Context.kt" \
+  "$TMP/android/content/res/Resources.kt" \
   "$TMP/android/view/View.kt" \
   "$TMP/android/view/inputmethod/EditorInfo.kt" \
   "$TMP/android/inputmethodservice/InputMethodService.kt" \
@@ -247,6 +271,7 @@ kotlinc \
   "$TMP/android/view/accessibility/AccessibilityEvent.kt" \
   "$TMP/android/graphics/Path.kt" \
   "$TMP/android/util/DisplayMetrics.kt" \
+  "$TMP/android/os/Build.kt" \
   "$TMP/android/os/Looper.kt" \
   "$TMP/android/os/Handler.kt" \
   "$TMP/android/os/SystemClock.kt" \

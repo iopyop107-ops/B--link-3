@@ -31,9 +31,10 @@ import android.widget.TextView
 import org.blink.app.capture.H264SurfaceDecoder
 import org.blink.app.capture.AacAudioDecoder
 import org.blink.app.capture.NativeVideoReceiver
-import org.blink.app.capture.RemoteTouchCoordinates
 import org.blink.app.capture.RemoteTouchProtocol
 import java.net.Inet4Address
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.Collections
@@ -111,7 +112,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
     private var lastWidth = 0
     private var lastHeight = 0
     private var lastCodecConfig: ByteArray? = null
-    private val port = 47000
+    private var port = 47000
 
 
     override fun onStart() {
@@ -147,6 +148,11 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
         window.navigationBarColor = Color.rgb(11, 18, 32)
         pairingCode = createPairingCode()
         buildReceiverScreen()
+        port = runCatching { findAvailableUdpPort() }.getOrElse { error ->
+            stateView.text = "تعذر اختيار منفذ استقبال متاح: ${error.message ?: "خطأ شبكة"}"
+            return
+        }
+        refreshNetworkPresentation()
         startReceiver()
     }
 
@@ -203,7 +209,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
                 clipboard.setPrimaryClip(ClipData.newPlainText("B-Link Nova receiver IP", firstAddress))
                 stateView.text = "تم نسخ عنوان الاستقبال."
             }
-        }, matchWrap(dp(5)))
+        }, matchWrap(5))
         panel.addView(addressCard, matchWrap())
 
         val pairCard = card()
@@ -239,8 +245,8 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
         }, LinearLayout.LayoutParams(0, dp(44), 1f))
         pairActions.addView(button("رمز جديد", SECONDARY) { rotatePairingCode(automatic = false) },
             LinearLayout.LayoutParams(0, dp(44), 1f).apply { leftMargin = dp(8) })
-        pairCard.addView(pairActions, matchWrap(dp(6)))
-        panel.addView(pairCard, matchWrap(dp(8)))
+        pairCard.addView(pairActions, matchWrap(6))
+        panel.addView(pairCard, matchWrap(8))
 
         stateView = text("جارٍ تشغيل المستقبل المشفّر…", 13f, Color.WHITE).apply {
             setPadding(dp(4), dp(8), dp(4), dp(8))
@@ -265,7 +271,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
             }
         }
         touchCard.addView(remoteTouchSwitch, matchWrap())
-        panel.addView(touchCard, matchWrap(dp(8)))
+        panel.addView(touchCard, matchWrap(8))
 
         val audioCard = card()
         audioCard.addView(text("الصوت المستلم", 12f, ACCENT, true))
@@ -278,9 +284,9 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
                 audioDecoder?.setMuted(!enabled)
             }
         }
-        audioCard.addView(audioOutputSwitch, matchWrap(dp(2)))
+        audioCard.addView(audioOutputSwitch, matchWrap(2))
         audioVolumeLabel = text("مستوى الصوت: 85%", 12f, MUTED)
-        audioCard.addView(audioVolumeLabel, matchWrap(dp(4)))
+        audioCard.addView(audioVolumeLabel, matchWrap(4))
         audioVolumeSeek = SeekBar(this).apply {
             max = 100
             progress = 85
@@ -295,7 +301,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
             })
         }
         audioCard.addView(audioVolumeSeek, matchWrap())
-        panel.addView(audioCard, matchWrap(dp(8)))
+        panel.addView(audioCard, matchWrap(8))
 
         val displayCard = card()
         displayCard.addView(text("الشاشة والطاقة", 12f, ACCENT, true))
@@ -308,9 +314,9 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
                 applyKeepScreenAwake()
             }
         }
-        displayCard.addView(keepScreenAwakeSwitch, matchWrap(dp(4)))
+        displayCard.addView(keepScreenAwakeSwitch, matchWrap(4))
         displayCard.addView(text("يُفعّل هذا الخيار عند اتصال هاتف مرسل فقط، ويمكن إيقافه لتوفير البطارية.", 11f, MUTED))
-        panel.addView(displayCard, matchWrap(dp(8)))
+        panel.addView(displayCard, matchWrap(8))
 
         val settingsScroll = ScrollView(this).apply {
             isFillViewport = false
@@ -336,6 +342,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
             setPadding(dp(3), dp(5), dp(3), 0)
         }, matchWrap())
         setContentView(root)
+        UiKit.applyInsets(this, root)
     }
 
     private fun handleRemoteTouch(event: MotionEvent): Boolean {
@@ -573,6 +580,24 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
         super.onDestroy()
     }
 
+    private fun findAvailableUdpPort(): Int {
+        // Prefer the documented default, but recover automatically when another
+        // process already occupies it. The QR and mDNS advertisement carry the
+        // selected port, so no manual configuration is needed on the sender.
+        val candidates = sequenceOf(47000) + (47001..47100).asSequence()
+        for (candidate in candidates) {
+            val available = runCatching {
+                DatagramSocket(null).use { socket ->
+                    socket.reuseAddress = false
+                    socket.bind(InetSocketAddress("0.0.0.0", candidate))
+                }
+                true
+            }.getOrDefault(false)
+            if (available) return candidate
+        }
+        throw IllegalStateException("لم نعثر على منفذ UDP متاح بين 47000 و47100")
+    }
+
     private fun startReceiver() {
         try {
             receiver = NativeVideoReceiver(this, port, pairingCode)
@@ -746,8 +771,8 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
 
     private fun text(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
         text = value
-        textSize = size
-        setTextColor(color)
+        textSize = maxOf(size, 12f)
+        setTextColor(if (color == MUTED) 0xFFB8C7D9.toInt() else color)
         if (bold) setTypeface(typeface, Typeface.BOLD)
     }
 
@@ -781,7 +806,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback, NativeVideoReceiver
         private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake_during_receive"
         private const val BACKGROUND = 0xFF0B1220.toInt()
         private const val CARD = 0xFF142236.toInt()
-        private const val MUTED = 0xFF9FB0C4.toInt()
+        private const val MUTED = 0xFFB8C7D9.toInt()
         private const val ACCENT = 0xFF20BFD8.toInt()
         private const val SECONDARY = 0xFF2A3D54.toInt()
     }

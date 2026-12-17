@@ -24,6 +24,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.os.PowerManager
 import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.Surface
@@ -38,6 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Captures Android display frames, encodes H.264, and optionally streams over authenticated BLP. */
 class CaptureService : Service() {
     private var projection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     @Volatile private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
@@ -55,6 +57,27 @@ class CaptureService : Service() {
     private var encodeWindowBytes = 0L
     private var adaptiveBitrateController: AdaptiveBitrateController? = null
     private var currentEncoderBitrate = 0
+    @Volatile private var pendingStartIntent: Intent? = null
+    private val lifecycleLock = Any()
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var displayManager: DisplayManager? = null
+    private var displayListenerRegistered = false
+    private var lastDisplayWidth = 0
+    private var lastDisplayHeight = 0
+    private var lastDisplayDensity = 0
+    private var captureWidth = 0
+    private var captureHeight = 0
+    private val displayResizeTask = Runnable { resizeCaptureForCurrentDisplay() }
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+                mainHandler.removeCallbacks(displayResizeTask)
+                mainHandler.postDelayed(displayResizeTask, 300L)
+            }
+        }
+    }
     private var qualityProfile = VideoQualityProfile.BALANCED
     private var audioStreamEnabled = false
     private var audioStreamBitrate = AudioStreamProfile.BALANCED.bitrate
@@ -112,6 +135,7 @@ class CaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                synchronized(lifecycleLock) { pendingStartIntent = null }
                 stopCapture()
                 return START_NOT_STICKY
             }
@@ -122,7 +146,15 @@ class CaptureService : Service() {
     }
 
     private fun startCapture(intent: Intent) {
-        if (encoder != null || !starting.compareAndSet(false, true)) return
+        synchronized(lifecycleLock) {
+            if (stopping.get() || finalized.get()) {
+                // Do not silently drop a fresh user request while the previous
+                // encoder is draining its final access unit.
+                pendingStartIntent = Intent(intent)
+                return
+            }
+            if (encoder != null || !starting.compareAndSet(false, true)) return
+        }
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         @Suppress("DEPRECATION")
         val resultData = if (Build.VERSION.SDK_INT >= 33) {
@@ -131,23 +163,42 @@ class CaptureService : Service() {
             intent.getParcelableExtra(EXTRA_RESULT_DATA)
         }
         if (resultCode != Activity.RESULT_OK || resultData == null) {
+            starting.set(false)
+            isActive = false
+            publishStatus("رفض B-Link بدء الجلسة لأن تصريح مشاركة الشاشة غير صالح أو مفقود. أعد طلب الإذن من التطبيق.")
             stopSelf()
             return
         }
 
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-
         try {
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            isActive = true
+            acquireCaptureWakeLock()
             val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             projection = manager.getMediaProjection(resultCode, resultData)
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
+            val activeProjection = projection ?: throw IllegalStateException("تعذر تهيئة جلسة مشاركة الشاشة")
+            val callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    mainHandler.post {
+                        if (!stopping.get() && !finalized.get()) {
+                            publishStatus("أوقف Android مشاركة الشاشة. جارٍ إنهاء جلسة B-Link بأمان…")
+                            stopCapture()
+                        }
+                    }
+                }
+            }
+            projectionCallback = callback
+            activeProjection.registerCallback(callback, mainHandler)
+            val metrics = currentDisplayMetrics()
+            lastDisplayWidth = metrics.widthPixels
+            lastDisplayHeight = metrics.heightPixels
+            lastDisplayDensity = metrics.densityDpi
+            registerDisplayListener()
             qualityProfile = VideoQualityProfile.fromName(intent.getStringExtra(EXTRA_QUALITY_PROFILE))
             remoteControlEnabled = intent.getBooleanExtra(EXTRA_REMOTE_CONTROL_ENABLED, false)
             audioStreamEnabled = intent.getBooleanExtra(EXTRA_AUDIO_STREAM_ENABLED, false)
@@ -257,86 +308,191 @@ class CaptureService : Service() {
             codecHandler = callbackHandler
             val selection = selectEncoder(width, height)
                 ?: throw IllegalStateException("No compatible AVC encoder mode found, even after reducing resolution and frame rate")
-            val captureWidth = selection.width
-            val captureHeight = selection.height
-            val fps = selection.fps
-            val selectedEncoder = selection.codec
-            val targetBitrate = qualityProfile.initialBitrate(captureWidth, captureHeight, fps)
-            currentEncoderBitrate = targetBitrate
-            adaptiveBitrateController = if (sink is NativeBLinkVideoSink) {
-                AdaptiveBitrateController(targetBitrate, qualityProfile.bitrateCeiling, qualityProfile.bitrateFloor)
-            } else null
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, captureWidth, captureHeight).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_LATENCY, 1)
-                if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            // Publish ownership before configure/start: either operation can throw.
-            // If it does, stopCapture()/finalizeCapture() must still release this codec.
-            val createdEncoder = MediaCodec.createByCodecName(selectedEncoder.name)
+            val (createdEncoder, createdSurface) = createConfiguredEncoder(selection, callbackHandler)
             encoder = createdEncoder
-            createdEncoder.setCallback(object : MediaCodec.Callback() {
-                    override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
-
-                    override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                        try {
-                            val buffer: ByteBuffer? = codec.getOutputBuffer(index)
-                            if (buffer != null && info.size > 0) {
-                                buffer.position(info.offset)
-                                buffer.limit(info.offset + info.size)
-                                val bytes = ByteArray(info.size)
-                                buffer.get(bytes)
-                                try {
-                                    sink?.onFrame(bytes, info.presentationTimeUs, info.flags)
-                                    encodedFrames++
-                                    recordEncodedFrame(bytes.size)
-                                } finally { bytes.fill(0) }
-                            }
-                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                // MediaCodec callbacks and stop/release are serialized on
-                                // the same HandlerThread to avoid racing a live callback.
-                                callbackHandler.post { finalizeCapture() }
-                            }
-                        } catch (error: Exception) {
-                            Log.e("B-Link", "Failed to consume H.264 output", error)
-                            stopCapture()
-                        } finally {
-                            runCatching { codec.releaseOutputBuffer(index, false) }
-                        }
-                    }
-
-                    override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                        sink?.onFormat(format)
-                    }
-
-                    override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
-                        Log.e("B-Link", "H.264 encoder failed", error)
-                        stopCapture()
-                    }
-                }, callbackHandler)
-            createdEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = createdEncoder.createInputSurface()
-            createdEncoder.start()
-
-            projection?.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() { stopCapture() }
-            }, Handler(mainLooper))
+            inputSurface = createdSurface
+            captureWidth = selection.width
+            captureHeight = selection.height
+            currentEncoderBitrate = qualityProfile.initialBitrate(selection.width, selection.height, selection.fps)
+            adaptiveBitrateController = if (sink is NativeBLinkVideoSink) {
+                AdaptiveBitrateController(currentEncoderBitrate, qualityProfile.bitrateCeiling, qualityProfile.bitrateFloor)
+            } else null
             virtualDisplay = projection?.createVirtualDisplay(
-                "B-Link screen capture", captureWidth, captureHeight, density,
+                "B-Link screen capture", selection.width, selection.height, density,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                inputSurface, null, null
+                createdSurface, null, null
             )
             if (virtualDisplay == null) throw IllegalStateException("Could not create virtual display")
-            val encoderKind = if (Build.VERSION.SDK_INT >= 29 && selectedEncoder.isHardwareAccelerated) "عتاد" else "برمجي/متوافق"
-            publishStatus("بدأ التقاط الشاشة · ${captureWidth}×${captureHeight} · $fps إطار/ث · ترميز $encoderKind · ${qualityProfile.title}")
+            val encoderKind = if (Build.VERSION.SDK_INT >= 29 && selection.codec.isHardwareAccelerated) "عتاد" else "برمجي/متوافق"
+            publishStatus("بدأ التقاط الشاشة · ${selection.width}×${selection.height} · ${selection.fps} إطار/ث · ترميز $encoderKind · ${qualityProfile.title}")
         } catch (error: Exception) {
             publishStatus("فشل إعداد الفيديو: ${error.message ?: "خطأ غير معروف"}")
             Log.e("B-Link", "Could not start H.264 encoder", error)
             stopCapture()
         }
+    }
+
+    private fun createConfiguredEncoder(
+        selection: EncoderSelection,
+        callbackHandler: Handler
+    ): Pair<MediaCodec, Surface> {
+        val targetBitrate = qualityProfile.initialBitrate(selection.width, selection.height, selection.fps)
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, selection.width, selection.height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, selection.fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_LATENCY, 1)
+            if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+        val createdEncoder = MediaCodec.createByCodecName(selection.codec.name)
+        try {
+            createdEncoder.setCallback(object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
+
+                override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    try {
+                        val buffer: ByteBuffer? = codec.getOutputBuffer(index)
+                        if (buffer != null && info.size > 0) {
+                            buffer.position(info.offset)
+                            buffer.limit(info.offset + info.size)
+                            val bytes = ByteArray(info.size)
+                            buffer.get(bytes)
+                            try {
+                                sink?.onFrame(bytes, info.presentationTimeUs, info.flags)
+                                encodedFrames++
+                                recordEncodedFrame(bytes.size)
+                            } finally { bytes.fill(0) }
+                        }
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            callbackHandler.post { finalizeCapture() }
+                        }
+                    } catch (error: Exception) {
+                        Log.e("B-Link", "Failed to consume H.264 output", error)
+                        stopCapture()
+                    } finally {
+                        runCatching { codec.releaseOutputBuffer(index, false) }
+                    }
+                }
+
+                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                    sink?.onFormat(format)
+                }
+
+                override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
+                    Log.e("B-Link", "H.264 encoder failed", error)
+                    stopCapture()
+                }
+            }, callbackHandler)
+            createdEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = createdEncoder.createInputSurface()
+            createdEncoder.start()
+            return createdEncoder to surface
+        } catch (error: Exception) {
+            runCatching { createdEncoder.stop() }
+            runCatching { createdEncoder.release() }
+            throw error
+        }
+    }
+
+    private fun currentDisplayMetrics(): DisplayMetrics {
+        val metrics = DisplayMetrics()
+        val manager = getSystemService(WINDOW_SERVICE) as WindowManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = manager.maximumWindowMetrics.bounds
+            metrics.widthPixels = bounds.width()
+            metrics.heightPixels = bounds.height()
+            metrics.densityDpi = resources.displayMetrics.densityDpi
+        } else {
+            @Suppress("DEPRECATION")
+            manager.defaultDisplay.getRealMetrics(metrics)
+        }
+        return metrics
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListenerRegistered) return
+        displayManager = getSystemService(DISPLAY_SERVICE) as DisplayManager
+        displayManager?.registerDisplayListener(displayListener, mainHandler)
+        displayListenerRegistered = true
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!displayListenerRegistered) return
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+        displayListenerRegistered = false
+        displayManager = null
+        mainHandler.removeCallbacks(displayResizeTask)
+    }
+
+    private fun resizeCaptureForCurrentDisplay() {
+        if (!isActive || stopping.get() || finalized.get()) return
+        val metrics = runCatching { currentDisplayMetrics() }.getOrNull() ?: return
+        if (metrics.widthPixels < 2 || metrics.heightPixels < 2) return
+        if (metrics.widthPixels == lastDisplayWidth && metrics.heightPixels == lastDisplayHeight &&
+            metrics.densityDpi == lastDisplayDensity) return
+
+        val target = qualityProfile.dimensions(metrics.widthPixels, metrics.heightPixels)
+        val handler = codecHandler ?: return
+        if (!handler.post {
+                if (stopping.get() || finalized.get()) return@post
+                val oldEncoder = encoder ?: return@post
+                val oldSurface = inputSurface ?: return@post
+                var replacementEncoder: MediaCodec? = null
+                var replacementSurface: Surface? = null
+                try {
+                    val selection = selectEncoder(target.width, target.height)
+                        ?: throw IllegalStateException("لا يوجد نمط ترميز متوافق مع أبعاد الشاشة الجديدة")
+                    val replacement = createConfiguredEncoder(selection, handler)
+                    replacementEncoder = replacement.first
+                    replacementSurface = replacement.second
+                    val activeDisplay = virtualDisplay ?: throw IllegalStateException("VirtualDisplay is not active")
+                    // Reuse the existing MediaProjection VirtualDisplay. Android 14+
+                    // restricts creating additional virtual displays for one token.
+                    activeDisplay.resize(selection.width, selection.height, metrics.densityDpi)
+                    activeDisplay.surface = replacement.second
+                    encoder = replacement.first
+                    inputSurface = replacement.second
+                    captureWidth = selection.width
+                    captureHeight = selection.height
+                    lastDisplayWidth = metrics.widthPixels
+                    lastDisplayHeight = metrics.heightPixels
+                    lastDisplayDensity = metrics.densityDpi
+                    currentEncoderBitrate = qualityProfile.initialBitrate(selection.width, selection.height, selection.fps)
+                    adaptiveBitrateController = if (sink is NativeBLinkVideoSink) {
+                        AdaptiveBitrateController(currentEncoderBitrate, qualityProfile.bitrateCeiling, qualityProfile.bitrateFloor)
+                    } else null
+                    replacementEncoder = null
+                    replacementSurface = null
+                    runCatching { oldEncoder.stop() }
+                    runCatching { oldEncoder.release() }
+                    runCatching { oldSurface.release() }
+                    requestSyncFrame("display orientation/size changed")
+                    publishStatus("تم تحديث أبعاد البث بعد تغيير اتجاه الشاشة · ${selection.width}×${selection.height}")
+                } catch (error: Exception) {
+                    runCatching { replacementEncoder?.stop() }
+                    runCatching { replacementEncoder?.release() }
+                    runCatching { replacementSurface?.release() }
+                    Log.w("B-Link", "Could not resize capture encoder; keeping the active stream", error)
+                    publishStatus("تغيّر اتجاه الشاشة، لكن تعذر إعادة ضبط الترميز: ${error.message ?: "خطأ غير معروف"}. أعد بدء البث إن استمرت المشكلة.")
+                }
+            }) {
+            Log.w("B-Link", "Could not schedule display resize")
+        }
+    }
+
+    private fun acquireCaptureWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val power = getSystemService(POWER_SERVICE) as PowerManager
+        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:BLinkCapture").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseCaptureWakeLock() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
     }
 
     private fun avcEncoders(): List<MediaCodecInfo> = runCatching {
@@ -439,10 +595,12 @@ class CaptureService : Service() {
 
     private fun publishStatus(message: String) {
         Log.i("B-Link", message)
+        lastStatus = message
         sendBroadcast(
             Intent(ACTION_STATUS)
                 .setPackage(packageName)
                 .putExtra(EXTRA_STATUS, message)
+                .putExtra(EXTRA_IS_ACTIVE, isActive)
         )
     }
 
@@ -485,6 +643,8 @@ class CaptureService : Service() {
         }
         setupThread = null
         stopRemoteControlPolling()
+        unregisterDisplayListener()
+        releaseCaptureWakeLock()
         runCatching { audioStreamer?.close() }
         audioStreamer = null
         runCatching { encoder?.stop() }
@@ -492,7 +652,13 @@ class CaptureService : Service() {
         encoder = null
         runCatching { inputSurface?.release() }
         inputSurface = null
-        runCatching { projection?.stop() }
+        projection?.let { activeProjection ->
+            projectionCallback?.let { callback ->
+                runCatching { activeProjection.unregisterCallback(callback) }
+            }
+            runCatching { activeProjection.stop() }
+        }
+        projectionCallback = null
         projection = null
         val closingSink = sink
         closingSink?.close()
@@ -504,6 +670,7 @@ class CaptureService : Service() {
         codecThread?.quitSafely()
         codecThread = null
         Log.i("B-Link", "Capture stopped; encoded frames=$encodedFrames")
+        isActive = false
         publishStatus(when {
             completedRecording != null && File(completedRecording).isFile && File(completedRecording).length() > 0L ->
                 "توقفت المشاركة. الإطارات: $encodedFrames · اكتمل حفظ MP4: $completedRecording"
@@ -512,12 +679,29 @@ class CaptureService : Service() {
             else -> "توقفت المشاركة. الإطارات المرمّزة: $encodedFrames"
         })
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        // Deliver lifecycle decisions on the main thread so a near-simultaneous
+        // ACTION_START cannot race stopSelf() and disappear during teardown.
+        mainHandler.post {
+            val restart = synchronized(lifecycleLock) {
+                val next = pendingStartIntent
+                pendingStartIntent = null
+                if (next != null) {
+                    stopping.set(false)
+                    finalized.set(false)
+                    starting.set(false)
+                }
+                next
+            }
+            if (restart != null) startCapture(restart) else {
+                starting.set(false)
+                stopSelf()
+            }
+        }
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(CHANNEL_ID, "B-Link screen capture", NotificationManager.IMPORTANCE_LOW)
+            val channel = NotificationChannel(CHANNEL_ID, "مشاركة الشاشة في B-Link", NotificationManager.IMPORTANCE_LOW)
             (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
         }
     }
@@ -527,19 +711,30 @@ class CaptureService : Service() {
             this, 1, Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val openIntent = PendingIntent.getActivity(
+            this, 2, Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         @Suppress("DEPRECATION")
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, CHANNEL_ID)
         else Notification.Builder(this)
-        return builder.setContentTitle("B-Link is capturing the screen")
-            .setContentText("B-Link screen capture is active. Stop from this notification.")
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
+        return builder.setContentTitle("B-Link يشارك الشاشة")
+            .setContentText("جلسة مشاركة الشاشة نشطة. اضغط للعودة إلى التطبيق أو أوقفها من هنا.")
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentIntent(openIntent)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Stop", stopIntent).build())
+            .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "إيقاف البث", stopIntent).build())
             .build()
     }
 
     override fun onDestroy() {
-        if (!stopping.get()) stopCapture()
+        // A rejected/empty start can be stopped before any capture resource exists.
+        // Do not overwrite its useful failure status with a synthetic "stopped" event.
+        val ownsCaptureResources = projection != null || encoder != null || sink != null || wakeLock != null
+        if (!stopping.get() && ownsCaptureResources) stopCapture()
+        unregisterDisplayListener()
+        releaseCaptureWakeLock()
         super.onDestroy()
     }
 
@@ -550,6 +745,11 @@ class CaptureService : Service() {
         const val ACTION_STOP = "org.blink.app.action.STOP_CAPTURE"
         const val ACTION_STATUS = "org.blink.app.action.CAPTURE_STATUS"
         const val EXTRA_STATUS = "status_message"
+        const val EXTRA_IS_ACTIVE = "is_active"
+        @Volatile var isActive: Boolean = false
+            private set
+        @Volatile var lastStatus: String = ""
+            private set
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_RECEIVER_HOST = "receiver_host"
