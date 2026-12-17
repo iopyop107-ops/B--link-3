@@ -10,7 +10,8 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BLINK = ROOT / "build/blink"
-CASES = ((320, 180, 10, 10), (640, 360, 15, 12), (1280, 720, 10, 8))
+CASES = ((320, 180, 10, 10), (640, 360, 15, 12), (1280, 720, 10, 8),
+         (1920, 1080, 10, 5), (3840, 2160, 5, 3))
 
 
 def need(name):

@@ -9,7 +9,7 @@ not a security mechanism.
 |---|---:|---|
 | 0 | 2 | magic `0x424C` |
 | 2 | 1 | version = 1 |
-| 3 | 1 | type: 1 Probe, 2 Announce, 3 Hello, 4 Accept, 5 Video, 6 Ack, 7 Bye |
+| 3 | 1 | type: 1 Probe, 2 Announce, 3 Hello, 4 Accept, 5 Video, 6 Ack, 7 Bye, 8 Control, 9 Audio, 10 Ping, 11 Pong |
 | 4 | 4 | session ID |
 | 8 | 4 | sequence number |
 | 12 | 4 | frame ID |
@@ -40,9 +40,13 @@ four. Old or dependent pictures can be dropped. Video is not retransmitted.
   to 8 per source IPv4 address per 60 seconds, with a 30-second cooldown after
   exceeding the limit, and 64 globally per 60 seconds. These values are
   configurable via `PairingPolicy`.
-- `Responder::rotateCode()` replaces the pairing PSK, clears pending handshakes
-  and replayed-ephemeral history, and resets rate-limit state. Existing active
-  sessions remain open; the old code cannot start a new session.
+- `Responder::rotateCode()` replaces the current pairing PSK, clears pending
+  handshakes and replayed-ephemeral history, and resets rate-limit state.
+  Existing active sessions remain open. When rotating an active sender's code,
+  the immediately previous PSK may be retained for a ten-minute reconnect grace
+  window; it is wiped immediately after an authenticated update acknowledgement
+  or when the grace expires. Rotations without an active peer do not retain the
+  previous code.
 - Reconnect requires a fresh handshake. Candidate and active sessions are bound
   to the source IPv4 address and UDP port that completed the handshake. A new
   endpoint must reconnect; seamless address migration/path validation is not
@@ -85,3 +89,15 @@ four. Old or dependent pictures can be dropped. Video is not retransmitted.
 Audio packets, congestion/bitrate adaptation, receiver feedback, authenticated
 capability exchange, Wi-Fi Direct negotiation, discovery authentication,
 official Noise test vectors and independent security review remain outstanding.
+
+
+## QR pairing, LAN discovery and authenticated liveness (0.6.0)
+
+Android QR payloads use `blink://pair` version 1 with exactly five query fields:
+`v`, `host`, `port`, `code`, and `exp`. The endpoint must be RFC1918 IPv4, the port must be valid, the pairing code is 20 hexadecimal characters, and the expiry is limited to the short ten-minute pairing window (with a modest clock-skew tolerance). QR codes are scanned locally by the sender and are not persisted.
+
+Android NSD/mDNS advertises `_blink._udp.` with a device/service name and UDP endpoint only. No pairing code, PSK, session key or other secret is included in service metadata. Discovery is informational; it does not authenticate a peer.
+
+`Ping` (type 10) and `Pong` (type 11) are valid BLP packet types and are sent only as authenticated encrypted session records. The sender probes every two seconds; the receiver echoes the opaque probe payload. A reconnect-capable sender waits for a negotiated heartbeat before applying timeout recovery so older peers without heartbeat support are not repeatedly disconnected. After eight seconds without a Pong, a supported peer retries a fresh Noise handshake with exponential backoff capped at 12 seconds. After reconnect, cached AVC/AAC codec configuration is resent.
+
+When rotating the pairing code, the receiver sends a `Control` payload with prefix `BLR1` followed by the new 20-character code over the existing authenticated session. The sender replaces its reconnect credential and replies with the four-byte `BLA1` acknowledgement, also inside the encrypted session. The receiver retries the update until acknowledged. During the bounded ten-minute recovery grace, the immediately previous PSK can establish a reconnect; once the new credential is acknowledged, the previous PSK is wiped. These codes must never be placed in NSD attributes, service names, logs, or plaintext network messages. Restarting the receiver loses the old active session; a fresh QR scan is required.

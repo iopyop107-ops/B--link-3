@@ -1,3 +1,7 @@
+> Historical snapshot: this report records the state before the later 0.4.2
+> APK build and first successful two-phone stream test on 2026-12-17. For current
+> status, see `ADAPTIVE_BITRATE_0.5.1.md` and the top-level `README.md`.
+
 # Test status (2026-12-16)
 
 ## Milestone "Real Two-Device Secure Connection": NOT COMPLETE

@@ -6,9 +6,12 @@ import android.util.Log
 import android.view.Surface
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Single-threaded low-latency H.264 decoder feeding a Surface. Frames that arrive
@@ -23,13 +26,16 @@ internal class H264SurfaceDecoder(
     private val handler = Handler(thread.looper)
     private val closed = AtomicBoolean(false)
     private val pendingFrames = AtomicInteger(0)
+    private val droppedFrames = AtomicLong(0)
     private val requireKeyFrame = AtomicBoolean(true)
-    private val maxQueuedFrames = 6
+    private val maxQueuedFrames = 2
     private var decoder: MediaCodec? = null
     private var width = 0
     private var height = 0
     private var waitingForKeyFrame = true
     private var decodedFrames = 0L
+    private var statsWindowStartMs = 0L
+    private var statsWindowFrames = 0L
 
     fun configure(newWidth: Int, newHeight: Int, codecData: ByteArray) {
         val configurationCopy = codecData.copyOf()
@@ -48,17 +54,19 @@ internal class H264SurfaceDecoder(
                 val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, newWidth, newHeight)
                 format.setByteBuffer("csd-0", ByteBuffer.wrap(foundSps))
                 format.setByteBuffer("csd-1", ByteBuffer.wrap(foundPps))
-                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
-                decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                    configure(format, surface, null, 0)
-                    start()
-                    setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-                }
+                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024)
+                if (android.os.Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                val createdDecoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                decoder = createdDecoder
+                createdDecoder.configure(format, surface, null, 0)
+                createdDecoder.start()
+                createdDecoder.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
                 width = newWidth
                 height = newHeight
                 waitingForKeyFrame = true
                 requireKeyFrame.set(true)
-                onStatus("Decoder ready: ${width}×${height}; waiting for keyframe")
+                onStatus("Decoder ready: ${width}×${height}; low-latency queue active; waiting for keyframe")
             } catch (error: Exception) {
                 releaseDecoder()
                 onStatus("H.264 decoder setup failed: ${error.message}")
@@ -76,10 +84,14 @@ internal class H264SurfaceDecoder(
         if (data.isEmpty() || closed.get()) return
         // MediaCodec owns its input buffer only during queueInputBuffer; copy so the
         // JNI callback can return immediately and release its Java byte array.
-        if (requireKeyFrame.get() && !keyFrame) return
+        if (requireKeyFrame.get() && !keyFrame) {
+            droppedFrames.incrementAndGet()
+            return
+        }
         val queued = pendingFrames.incrementAndGet()
         if (queued > maxQueuedFrames) {
             pendingFrames.decrementAndGet()
+            droppedFrames.incrementAndGet()
             requireKeyFrame.set(true)
             return
         }
@@ -88,20 +100,26 @@ internal class H264SurfaceDecoder(
             try {
                 if (closed.get()) return@post
                 val codec = decoder ?: return@post
-                if ((waitingForKeyFrame || requireKeyFrame.get()) && !keyFrame) return@post
+                if ((waitingForKeyFrame || requireKeyFrame.get()) && !keyFrame) {
+                    droppedFrames.incrementAndGet()
+                    return@post
+                }
                 val inputIndex = codec.dequeueInputBuffer(0)
                 if (inputIndex < 0) {
+                    droppedFrames.incrementAndGet()
                     waitingForKeyFrame = true
                     requireKeyFrame.set(true)
                     return@post
                 }
                 val input = codec.getInputBuffer(inputIndex) ?: run {
+                    droppedFrames.incrementAndGet()
                     waitingForKeyFrame = true
                     requireKeyFrame.set(true)
                     return@post
                 }
                 input.clear()
                 if (copy.size > input.remaining()) {
+                    droppedFrames.incrementAndGet()
                     codec.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
                     waitingForKeyFrame = true
                     requireKeyFrame.set(true)
@@ -115,6 +133,7 @@ internal class H264SurfaceDecoder(
                 }
                 drainOutput(codec)
             } catch (error: Exception) {
+                droppedFrames.incrementAndGet()
                 waitingForKeyFrame = true
                 requireKeyFrame.set(true)
                 onStatus("Video decode error; waiting for a new keyframe")
@@ -126,6 +145,7 @@ internal class H264SurfaceDecoder(
         }) {
             copy.fill(0)
             pendingFrames.decrementAndGet()
+            droppedFrames.incrementAndGet()
         }
     }
 
@@ -136,7 +156,17 @@ internal class H264SurfaceDecoder(
             if (index < 0) break
             codec.releaseOutputBuffer(index, true)
             decodedFrames++
-            if (decodedFrames % 120L == 0L) onStatus("Receiving video · $decodedFrames decoded frames")
+            val now = SystemClock.elapsedRealtime()
+            if (statsWindowStartMs == 0L) {
+                statsWindowStartMs = now
+                statsWindowFrames = decodedFrames
+            } else if (now - statsWindowStartMs >= 2000L) {
+                val elapsedMs = now - statsWindowStartMs
+                val fps = (decodedFrames - statsWindowFrames) * 1000.0 / elapsedMs
+                onStatus(String.format(Locale.US, "Receiving video · %.1f decoded FPS · %d drops", fps, droppedFrames.get()))
+                statsWindowStartMs = now
+                statsWindowFrames = decodedFrames
+            }
         }
     }
 

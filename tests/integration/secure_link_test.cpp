@@ -143,7 +143,33 @@ int main() {
     CHECK(pump(server, r).kind == Ev::Established && r.active());
   }
 
-  // 12. Session keys cannot be copied; moving transfers ownership and closes the source.
+  // 12. Authenticated liveness echo and encrypted pairing-secret rotation for reconnect.
+  { Responder r(rx, code); Client c;
+    CHECK(c.pair(rx, r, code)); CHECK(pump(rx, r).kind == Ev::Established);
+    Packet ping; ping.type = Ping; ping.payload = Bytes{1,2,3,4,5,6,7,8};
+    c.u.sendRaw(c.ss->seal(ping), to);
+    auto received = pump(rx, r);
+    CHECK(received.kind == Ev::Packet && received.packet && received.packet->type == Ping);
+    Packet pong; pong.type = Pong; pong.payload = received.packet->payload;
+    CHECK(r.send(pong));
+    sockaddr_in from{}; Bytes pongWire = c.u.recvRaw(from);
+    auto pongPacket = c.ss->open(pongWire);
+    CHECK(pongPacket && pongPacket->type == Pong && pongPacket->payload == ping.payload);
+
+    const std::string nextCode = newCode();
+    Packet update; update.type = Control; update.payload = Bytes{'B','L','R','1'};
+    update.payload.insert(update.payload.end(), nextCode.begin(), nextCode.end());
+    CHECK(r.send(update));
+    Bytes updateWire = c.u.recvRaw(from);
+    auto updatePacket = c.ss->open(updateWire);
+    CHECK(updatePacket && updatePacket->type == Control && updatePacket->payload == update.payload);
+    r.rotateCode(nextCode);
+    Client stale, fresh;
+    CHECK(!stale.pair(rx, r, code));
+    CHECK(fresh.pair(rx, r, nextCode));
+    CHECK(pump(rx, r).kind == Ev::Established && r.active());
+  }
+  // 13. Session keys cannot be copied; moving transfers ownership and closes the source.
   static_assert(!std::is_copy_constructible<Session>::value, "Session must not be copyable");
   static_assert(!std::is_copy_assignable<Session>::value, "Session must not be copy assignable");
   static_assert(std::is_move_constructible<Session>::value, "Session must be movable");
@@ -151,7 +177,7 @@ int main() {
     crypto::random(k.second.data(), k.second.size()); Session a(k.first, k.second);
     Session b(std::move(a)); CHECK(!a.isOpen() && b.isOpen()); b.close(); CHECK(!b.isOpen()); }
 
-  // 13. Per-address pairing attempts are rate limited and code rotation resets the gate.
+  // 14. Per-address pairing attempts are rate limited and code rotation resets the gate.
   { PairingPolicy policy; policy.maxHelloPerAddress = 1; policy.maxHelloGlobal = 10;
     policy.rateCooldown = std::chrono::milliseconds(2000); Responder r(rx, code, policy); Client c;
     Noise wrong(pskFromCode("00000000000000000000")); Packet h; h.type = Hello; h.payload = wrong.start();
@@ -185,7 +211,61 @@ int main() {
     CHECK(fresh.pair(rx, r, rotated)); CHECK(pump(rx, r).kind == Ev::Established);
   }
 
-  // 16. Code typing: case, spaces and dashes are accepted; wrong length or non-hex is not.
+  // 16. A rotated credential remains usable briefly for reconnect if its encrypted
+  // update was lost; acknowledgement retires the previous credential immediately.
+  { Responder r(rx, code); Client first;
+    CHECK(first.pair(rx, r, code)); CHECK(pump(rx, r).kind == Ev::Established);
+    const std::string rotated = newCode();
+    r.rotateCode(rotated, true);
+    Client resumed;
+    CHECK(resumed.pair(rx, r, code));
+    CHECK(pump(rx, r).kind == Ev::Established && r.active());
+    Packet update; update.type = Control; update.payload = Bytes{'B','L','R','1'};
+    update.payload.insert(update.payload.end(), rotated.begin(), rotated.end());
+    CHECK(r.send(update));
+    sockaddr_in from{}; Bytes wire = resumed.u.recvRaw(from);
+    auto updatePacket = resumed.ss->open(wire);
+    CHECK(updatePacket && updatePacket->type == Control && updatePacket->payload == update.payload);
+    Packet ack; ack.type = Control; ack.payload = Bytes{'B','L','A','1'};
+    resumed.u.sendRaw(resumed.ss->seal(ack), to);
+    auto ackEvent = pump(rx, r);
+    CHECK(ackEvent.kind == Ev::Packet && ackEvent.packet && ackEvent.packet->payload == ack.payload);
+    r.confirmCodeUpdate();
+    Client stale, current;
+    CHECK(!stale.pair(rx, r, code));
+    CHECK(current.pair(rx, r, rotated));
+    CHECK(pump(rx, r).kind == Ev::Established);
+  }
+
+  // 17. The previous code's recovery window is bounded even without an ACK.
+  { PairingPolicy policy; policy.rotationGrace = std::chrono::milliseconds(25);
+    Responder r(rx, code, policy); Client first;
+    CHECK(first.pair(rx, r, code)); CHECK(pump(rx, r).kind == Ev::Established);
+    const std::string rotated = newCode(); r.rotateCode(rotated, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+    Client stale, current;
+    CHECK(!stale.pair(rx, r, code));
+    CHECK(current.pair(rx, r, rotated)); CHECK(pump(rx, r).kind == Ev::Established);
+  }
+
+  // 18. Authenticated reverse-direction mouse/keyboard control supports bounded v2/v3 records.
+  { Responder r(rx, code); Client c;
+    CHECK(c.pair(rx, r, code)); CHECK(pump(rx, r).kind == Ev::Established);
+    Bytes touch{2, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0,
+                0, 0x3e, 0x80, 0, 0, 0x3f, 0x40, 0, 0};
+    CHECK(!r.sendControl(Bytes{}));
+    CHECK(!r.sendControl(Bytes(321, 1)));
+    CHECK(r.sendControl(touch));
+    sockaddr_in from{}; Bytes record = c.u.recvRaw(from);
+    auto command = c.ss->open(record);
+    CHECK(command && command->type == Control && command->payload == touch);
+    Bytes keyboard(320, 0x5a);
+    CHECK(r.sendControl(keyboard));
+    record = c.u.recvRaw(from);
+    command = c.ss->open(record);
+    CHECK(command && command->type == Control && command->payload == keyboard);
+  }
+  // 19. Code typing: case, spaces and dashes are accepted; wrong length or non-hex is not.
   CHECK(normalizeCode("ABCD EF01-2345 6789 ABCD") == std::optional<std::string>("abcdef0123456789abcd"));
   CHECK(!normalizeCode("abcdef012345678") && !normalizeCode("abcdef0123456789abcde") && !normalizeCode("ghijklmnopqrstuvwxyz"));
   bool invalidCodeRejected = false;

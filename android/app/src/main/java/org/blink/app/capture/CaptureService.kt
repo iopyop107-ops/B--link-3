@@ -12,35 +12,97 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.graphics.drawable.Icon
 import android.util.Log
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.Surface
 import android.view.WindowManager
 import org.blink.app.MainActivity
+import org.blink.app.RemoteControlAccessibilityService
 import java.nio.ByteBuffer
+import java.io.File
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Captures Android display frames, encodes H.264, and optionally streams over authenticated BLP. */
 class CaptureService : Service() {
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private var encoder: MediaCodec? = null
+    @Volatile private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var codecThread: HandlerThread? = null
     @Volatile private var codecHandler: Handler? = null
     private var sink: EncodedFrameSink? = null
+    private var setupThread: HandlerThread? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val starting = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
     private val finalized = AtomicBoolean(false)
     private var encodedFrames = 0L
+    private var encodeWindowStartMs = 0L
+    private var encodeWindowFrames = 0L
+    private var encodeWindowBytes = 0L
+    private var adaptiveBitrateController: AdaptiveBitrateController? = null
+    private var currentEncoderBitrate = 0
+    private var qualityProfile = VideoQualityProfile.BALANCED
+    private var audioStreamEnabled = false
+    private var audioStreamBitrate = AudioStreamProfile.BALANCED.bitrate
+    private var audioEnhancementEnabled = true
+    private var recordingEnabled = false
+    @Volatile private var audioStreamer: AudioPlaybackStreamer? = null
+    @Volatile private var remoteControlEnabled = false
+    private var remoteControlThread: HandlerThread? = null
+    private var remoteControlHandler: Handler? = null
+    @Volatile private var controlWarningShown = false
+    private var controlWasAllowed = false
+    private val pollRemoteControl = object : Runnable {
+        override fun run() {
+            val remoteStillAllowed = getSharedPreferences(REMOTE_PREFS, MODE_PRIVATE)
+                .getBoolean(REMOTE_PREF_KEY, false)
+            val allowed = remoteControlEnabled && remoteStillAllowed
+            if (!allowed && controlWasAllowed) {
+                RemoteControlAccessibilityService.cancelPendingGesture()
+            }
+            controlWasAllowed = allowed
+
+            val streaming = sink as? NativeBLinkVideoSink
+            // Drain a small bounded batch each tick. This preserves order while
+            // allowing 60 Hz mouse movement and keyboard down/up pairs without
+            // leaving stale pointer movement queued behind a burst of key events.
+            var drained = 0
+            while (drained < 8) {
+                val command = streaming?.pollControl() ?: break
+                drained++
+                try {
+                    if (allowed && RemoteControlAccessibilityService.isAvailable()) {
+                        val touch = RemoteTouchProtocol.decode(command)
+                        if (touch != null) {
+                            RemoteControlAccessibilityService.dispatchNormalizedTouch(touch)
+                        } else {
+                            val keyboard = RemoteKeyboardProtocol.decode(command)
+                            if (keyboard != null) RemoteControlAccessibilityService.dispatchKeyboard(keyboard)
+                        }
+                    } else if (allowed && !controlWarningShown) {
+                        controlWarningShown = true
+                        RemoteControlAccessibilityService.cancelPendingGesture()
+                        publishStatus("وصل طلب تحكم، لكن خدمة إمكانية الوصول في B-Link غير مفعّلة على هذا الهاتف.")
+                    }
+                } finally { command.fill(0) }
+            }
+            remoteControlHandler?.postDelayed(this, 20L)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -60,7 +122,7 @@ class CaptureService : Service() {
     }
 
     private fun startCapture(intent: Intent) {
-        if (encoder != null) return
+        if (encoder != null || !starting.compareAndSet(false, true)) return
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         @Suppress("DEPRECATION")
         val resultData = if (Build.VERSION.SDK_INT >= 33) {
@@ -86,8 +148,16 @@ class CaptureService : Service() {
             val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
             (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
-            val width = (metrics.widthPixels and -2).coerceAtLeast(2)
-            val height = (metrics.heightPixels and -2).coerceAtLeast(2)
+            qualityProfile = VideoQualityProfile.fromName(intent.getStringExtra(EXTRA_QUALITY_PROFILE))
+            remoteControlEnabled = intent.getBooleanExtra(EXTRA_REMOTE_CONTROL_ENABLED, false)
+            audioStreamEnabled = intent.getBooleanExtra(EXTRA_AUDIO_STREAM_ENABLED, false)
+            audioStreamBitrate = intent.getIntExtra(EXTRA_AUDIO_STREAM_BITRATE, AudioStreamProfile.BALANCED.bitrate)
+                .coerceIn(48_000, 256_000)
+            audioEnhancementEnabled = intent.getBooleanExtra(EXTRA_AUDIO_ENHANCEMENT_ENABLED, true)
+            recordingEnabled = intent.getBooleanExtra(EXTRA_RECORD_ENABLED, false)
+            val dimensions = qualityProfile.dimensions(metrics.widthPixels, metrics.heightPixels)
+            val width = dimensions.width
+            val height = dimensions.height
             val density = metrics.densityDpi
 
             val receiverHost = intent.getStringExtra(EXTRA_RECEIVER_HOST)?.trim().orEmpty()
@@ -95,27 +165,120 @@ class CaptureService : Service() {
             val pairingCode = intent.getStringExtra(EXTRA_PAIRING_CODE).orEmpty()
             intent.removeExtra(EXTRA_PAIRING_CODE)
             if (receiverHost.isEmpty() && receiverPort == 0 && pairingCode.isEmpty()) {
-                sink = PrivateH264FileSink(this)
+                require(recordingEnabled) { "فعّل تسجيل MP4 أو أدخل بيانات الهاتف المستقبل لبدء البث." }
+                val recorder = RecordingMuxerSink(this)
+                sink = CompositeEncodedFrameSink(null, recorder)
+                publishStatus("جارٍ بدء تسجيل MP4 محلياً.")
+                startEncoder(width, height, density)
             } else {
                 require(receiverHost.isNotEmpty() && receiverPort in 1..65535 && pairingCode.isNotEmpty()) {
-                    "To stream, enter receiver IP, UDP port and the 20-character pairing code; otherwise leave all three blank."
+                    "To stream, scan a valid B-Link QR code or enter receiver IP, UDP port and the 20-character pairing code; otherwise leave all three blank."
                 }
-                val streamingSink = NativeBLinkVideoSink(receiverHost, receiverPort, pairingCode)
-                sink = streamingSink
-                streamingSink.awaitConnected(5, java.util.concurrent.TimeUnit.SECONDS)
+                val streamingSink = NativeBLinkVideoSink(receiverHost, receiverPort, pairingCode) {
+                    requestSyncFrame("transport recovery")
+                }
+                val recorder = if (recordingEnabled) RecordingMuxerSink(this) else null
+                sink = CompositeEncodedFrameSink(streamingSink, recorder)
+                publishStatus(if (recordingEnabled) "جارٍ إنشاء الاتصال المشفّر وتهيئة تسجيل MP4…" else "جارٍ إنشاء اتصال مشفّر مع مستقبل B-Link…")
+
+                // Pairing waits on a worker, never on the Android service/main thread.
+                val worker = HandlerThread("BLink-Connection-Setup").also { it.start() }
+                setupThread = worker
+                val setupHandler = Handler(worker.looper)
+                val posted = setupHandler.post {
+                    val connection = runCatching {
+                        streamingSink.awaitConnected(55, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    mainHandler.post mainThread@{
+                        setupThread?.quitSafely()
+                        setupThread = null
+                        if (stopping.get() || finalized.get()) return@mainThread
+                        connection.onSuccess {
+                            publishStatus("تم إنشاء الاتصال المشفّر. جارٍ بدء الفيديو والصوت…")
+                            if (remoteControlEnabled) startRemoteControlPolling()
+                            if (audioStreamEnabled && projection != null) {
+                                audioStreamer = AudioPlaybackStreamer(projection!!, streamingSink, audioStreamBitrate, audioEnhancementEnabled) { message ->
+                                    publishStatus(message)
+                                }
+                            }
+                            startEncoder(width, height, density)
+                        }.onFailure { error ->
+                            publishStatus("فشل الاتصال الآمن: ${error.message ?: "خطأ غير معروف"}")
+                            stopCapture()
+                        }
+                    }
+                }
+                if (!posted) throw IllegalStateException("Could not start the B-Link connection worker")
             }
+        } catch (error: Exception) {
+            publishStatus("تعذر بدء مشاركة الشاشة: ${error.message ?: "خطأ غير معروف"}")
+            Log.e("B-Link", "Could not start screen capture", error)
+            stopCapture()
+        }
+    }
+
+    private data class EncoderSelection(
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val codec: MediaCodecInfo
+    )
+
+    private fun selectEncoder(width: Int, height: Int): EncoderSelection? {
+        // Query each device codec's alignment. Some hardware accepts only 16x16
+        // aligned dimensions; checking only even sizes caused avoidable fallbacks.
+        val encoders = avcEncoders()
+        for (fps in qualityProfile.frameRateCandidates()) {
+            for (candidate in qualityProfile.resolutionCandidates(width, height)) {
+                val supported = encoders.mapNotNull { info -> runCatching {
+                    val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+                    val wa = caps.widthAlignment.coerceAtLeast(1)
+                    val ha = caps.heightAlignment.coerceAtLeast(1)
+                    val alignedWidth = (candidate.width / wa) * wa
+                    val alignedHeight = (candidate.height / ha) * ha
+                    if (alignedWidth < 2 || alignedHeight < 2 ||
+                        !caps.areSizeAndRateSupported(alignedWidth, alignedHeight, fps.toDouble())) null
+                    else EncoderSelection(alignedWidth, alignedHeight, fps, info)
+                }.getOrNull() }
+                val hardware = if (Build.VERSION.SDK_INT >= 29) {
+                    supported.firstOrNull { runCatching { it.codec.isHardwareAccelerated }.getOrDefault(false) }
+                } else null
+                (hardware ?: supported.firstOrNull())?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun startEncoder(width: Int, height: Int, density: Int) {
+        if (stopping.get() || finalized.get()) return
+        try {
             codecThread = HandlerThread("BLink-H264-encoder").also { it.start() }
             val callbackHandler = Handler(codecThread!!.looper)
             codecHandler = callbackHandler
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            val selection = selectEncoder(width, height)
+                ?: throw IllegalStateException("No compatible AVC encoder mode found, even after reducing resolution and frame rate")
+            val captureWidth = selection.width
+            val captureHeight = selection.height
+            val fps = selection.fps
+            val selectedEncoder = selection.codec
+            val targetBitrate = qualityProfile.initialBitrate(captureWidth, captureHeight, fps)
+            currentEncoderBitrate = targetBitrate
+            adaptiveBitrateController = if (sink is NativeBLinkVideoSink) {
+                AdaptiveBitrateController(targetBitrate, qualityProfile.bitrateCeiling, qualityProfile.bitrateFloor)
+            } else null
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, captureWidth, captureHeight).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, (width * height * 3).coerceIn(1_000_000, 8_000_000))
-                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_LATENCY, 1)
+                if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                setCallback(object : MediaCodec.Callback() {
+            // Publish ownership before configure/start: either operation can throw.
+            // If it does, stopCapture()/finalizeCapture() must still release this codec.
+            val createdEncoder = MediaCodec.createByCodecName(selectedEncoder.name)
+            encoder = createdEncoder
+            createdEncoder.setCallback(object : MediaCodec.Callback() {
                     override fun onInputBufferAvailable(codec: MediaCodec, index: Int) = Unit
 
                     override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
@@ -129,6 +292,7 @@ class CaptureService : Service() {
                                 try {
                                     sink?.onFrame(bytes, info.presentationTimeUs, info.flags)
                                     encodedFrames++
+                                    recordEncodedFrame(bytes.size)
                                 } finally { bytes.fill(0) }
                             }
                             if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -153,24 +317,133 @@ class CaptureService : Service() {
                         stopCapture()
                     }
                 }, callbackHandler)
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                inputSurface = createInputSurface()
-                start()
-            }
+            createdEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            inputSurface = createdEncoder.createInputSurface()
+            createdEncoder.start()
 
             projection?.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() { stopCapture() }
             }, Handler(mainLooper))
             virtualDisplay = projection?.createVirtualDisplay(
-                "B-Link screen capture", width, height, density,
+                "B-Link screen capture", captureWidth, captureHeight, density,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 inputSurface, null, null
             )
             if (virtualDisplay == null) throw IllegalStateException("Could not create virtual display")
+            val encoderKind = if (Build.VERSION.SDK_INT >= 29 && selectedEncoder.isHardwareAccelerated) "عتاد" else "برمجي/متوافق"
+            publishStatus("بدأ التقاط الشاشة · ${captureWidth}×${captureHeight} · $fps إطار/ث · ترميز $encoderKind · ${qualityProfile.title}")
         } catch (error: Exception) {
-            Log.e("B-Link", "Could not start screen capture", error)
+            publishStatus("فشل إعداد الفيديو: ${error.message ?: "خطأ غير معروف"}")
+            Log.e("B-Link", "Could not start H.264 encoder", error)
             stopCapture()
         }
+    }
+
+    private fun avcEncoders(): List<MediaCodecInfo> = runCatching {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { info -> info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) } }
+    }.getOrDefault(emptyList())
+
+    private fun startRemoteControlPolling() {
+        if (!remoteControlEnabled || remoteControlThread != null) return
+        RemoteControlAccessibilityService.resetControlSequence()
+        controlWarningShown = false
+        controlWasAllowed = getSharedPreferences(REMOTE_PREFS, MODE_PRIVATE)
+            .getBoolean(REMOTE_PREF_KEY, false) && remoteControlEnabled
+        if (!RemoteControlAccessibilityService.isAvailable()) {
+            publishStatus("الفيديو جاهز. فعّل B-Link من إعدادات إمكانية الوصول في هاتف المصدر للسماح بالتحكم باللمس.")
+        }
+        val thread = HandlerThread("B-Link-Remote-Control").also { it.start() }
+        remoteControlThread = thread
+        remoteControlHandler = Handler(thread.looper).also { it.post(pollRemoteControl) }
+    }
+
+    private fun stopRemoteControlPolling() {
+        remoteControlHandler?.removeCallbacksAndMessages(null)
+        if (controlWasAllowed) RemoteControlAccessibilityService.cancelPendingGesture()
+        controlWasAllowed = false
+        remoteControlHandler = null
+        remoteControlThread?.quitSafely()
+        remoteControlThread = null
+        remoteControlEnabled = false
+    }
+
+    /** Ask MediaCodec for an IDR immediately when transport recovery starts. */
+    private fun requestSyncFrame(reason: String) {
+        val handler = codecHandler ?: return // The sink is created before the encoder.
+        if (!handler.post {
+                val activeEncoder = encoder ?: return@post
+                try {
+                    val parameters = Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                    }
+                    activeEncoder.setParameters(parameters)
+                    Log.i("B-Link", "Requested H.264 keyframe: $reason")
+                } catch (error: Exception) {
+                    Log.w("B-Link", "Encoder rejected an immediate keyframe request: $reason", error)
+                }
+            }) {
+            Log.w("B-Link", "Could not schedule an immediate keyframe request: $reason")
+        }
+    }
+
+    private fun recordEncodedFrame(byteCount: Int) {
+        val now = SystemClock.elapsedRealtime()
+        if (encodeWindowStartMs == 0L) encodeWindowStartMs = now
+        encodeWindowFrames++
+        encodeWindowBytes += byteCount.toLong()
+        val elapsedMs = now - encodeWindowStartMs
+        if (elapsedMs < 2000L) return
+
+        val fps = encodeWindowFrames * 1000.0 / elapsedMs
+        val mbps = encodeWindowBytes * 8.0 / elapsedMs / 1000.0
+        val transport = sink as? NativeBLinkVideoSink
+        val snapshot = transport?.snapshot()
+        val controller = adaptiveBitrateController
+        var adaptation = ""
+        if (snapshot != null && controller != null) {
+            val decision = controller.update(snapshot, now)
+            if (decision.changed || decision.requestKeyFrame) {
+                val previousBitrate = currentEncoderBitrate
+                try {
+                    val parameters = Bundle().apply {
+                        if (decision.changed) putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, decision.bitrate)
+                        if (decision.requestKeyFrame) putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                    }
+                    encoder?.setParameters(parameters)
+                    currentEncoderBitrate = decision.bitrate
+                } catch (error: Exception) {
+                    controller.onApplyFailed(decision.bitrate, previousBitrate)
+                    Log.w("B-Link", "Adaptive encoder update rejected; keeping $previousBitrate bps", error)
+                }
+            }
+            adaptation = String.format(
+                Locale.US,
+                " · target %d kbps · queue %d/%d · sent %d · dropped %d · errors %d",
+                currentEncoderBitrate / 1000,
+                snapshot.queueDepth,
+                snapshot.queueCapacity,
+                snapshot.sentFrames,
+                snapshot.droppedFrames,
+                snapshot.sendFailures
+            ) + if (snapshot.reconnectCount > 0) " · إعادات اتصال ناجحة ${snapshot.reconnectCount}" else ""
+            if (decision.reason != "stable") Log.i("B-Link", "Adaptive bitrate: ${decision.reason}; target=${decision.bitrate}")
+        } else if (currentEncoderBitrate > 0) {
+            adaptation = " · ${currentEncoderBitrate / 1000} kbps · local capture"
+        }
+        publishStatus(String.format(Locale.US, "الترميز: %.1f إطار/ث · %.2f ميغابت/ث%s", fps, mbps, adaptation))
+        encodeWindowStartMs = now
+        encodeWindowFrames = 0L
+        encodeWindowBytes = 0L
+    }
+
+    private fun publishStatus(message: String) {
+        Log.i("B-Link", message)
+        sendBroadcast(
+            Intent(ACTION_STATUS)
+                .setPackage(packageName)
+                .putExtra(EXTRA_STATUS, message)
+        )
     }
 
     private fun stopCapture() {
@@ -206,6 +479,14 @@ class CaptureService : Service() {
             return
         }
         if (!finalized.compareAndSet(false, true)) return
+        setupThread?.let { worker ->
+            worker.interrupt()
+            worker.quitSafely()
+        }
+        setupThread = null
+        stopRemoteControlPolling()
+        runCatching { audioStreamer?.close() }
+        audioStreamer = null
         runCatching { encoder?.stop() }
         runCatching { encoder?.release() }
         encoder = null
@@ -213,12 +494,23 @@ class CaptureService : Service() {
         inputSurface = null
         runCatching { projection?.stop() }
         projection = null
-        sink?.close()
+        val closingSink = sink
+        closingSink?.close()
+        val completedRecording = (closingSink as? CompositeEncodedFrameSink)?.completedRecordingPath()
         sink = null
+        adaptiveBitrateController = null
+        currentEncoderBitrate = 0
         codecHandler = null
         codecThread?.quitSafely()
         codecThread = null
         Log.i("B-Link", "Capture stopped; encoded frames=$encodedFrames")
+        publishStatus(when {
+            completedRecording != null && File(completedRecording).isFile && File(completedRecording).length() > 0L ->
+                "توقفت المشاركة. الإطارات: $encodedFrames · اكتمل حفظ MP4: $completedRecording"
+            closingSink is CompositeEncodedFrameSink && closingSink.recordingPath() != null ->
+                "توقفت المشاركة، لكن تعذر تأكيد اكتمال ملف MP4. راجع سجل التطبيق قبل مشاركة الملف."
+            else -> "توقفت المشاركة. الإطارات المرمّزة: $encodedFrames"
+        })
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -256,11 +548,21 @@ class CaptureService : Service() {
     companion object {
         const val ACTION_START = "org.blink.app.action.START_CAPTURE"
         const val ACTION_STOP = "org.blink.app.action.STOP_CAPTURE"
+        const val ACTION_STATUS = "org.blink.app.action.CAPTURE_STATUS"
+        const val EXTRA_STATUS = "status_message"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_RECEIVER_HOST = "receiver_host"
         const val EXTRA_RECEIVER_PORT = "receiver_port"
         const val EXTRA_PAIRING_CODE = "pairing_code"
+        const val EXTRA_QUALITY_PROFILE = "quality_profile"
+        const val EXTRA_REMOTE_CONTROL_ENABLED = "remote_control_enabled"
+        const val EXTRA_AUDIO_STREAM_ENABLED = "audio_stream_enabled"
+        const val EXTRA_AUDIO_STREAM_BITRATE = "audio_stream_bitrate"
+        const val EXTRA_AUDIO_ENHANCEMENT_ENABLED = "audio_enhancement_enabled"
+        const val EXTRA_RECORD_ENABLED = "record_mp4_enabled"
+        private const val REMOTE_PREFS = "blink_settings"
+        private const val REMOTE_PREF_KEY = "remote_control_enabled"
         private const val CHANNEL_ID = "blink_capture"
         private const val NOTIFICATION_ID = 4201
     }

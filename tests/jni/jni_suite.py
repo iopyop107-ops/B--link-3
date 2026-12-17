@@ -69,6 +69,55 @@ def fixture(size: int, seed: int, nal: int) -> bytes:
     return bytes(data)
 
 
+
+def make_aac_fixture(temp: pathlib.Path) -> tuple[pathlib.Path, list[pathlib.Path]] | None:
+    """Encode real AAC-LC ADTS and split it into raw AAC access units."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return None
+    adts_path = temp / "jni-aac-fixture.aac"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+        "sine=frequency=997:sample_rate=48000:duration=1.0",
+        "-ac", "2", "-ar", "48000", "-c:a", "aac", "-profile:a", "aac_low",
+        "-b:a", "128k", "-f", "adts", "-y", str(adts_path),
+    ], check=True)
+    raw = adts_path.read_bytes()
+    offset = 0
+    frames: list[bytes] = []
+    asc: bytes | None = None
+    while offset + 7 <= len(raw):
+        if raw[offset] != 0xFF or (raw[offset + 1] & 0xF6) != 0xF0:
+            raise AssertionError(f"invalid ADTS sync/header at byte {offset}")
+        profile = (raw[offset + 2] >> 6) & 0x03
+        frequency_index = (raw[offset + 2] >> 2) & 0x0F
+        channels = ((raw[offset + 2] & 0x01) << 2) | ((raw[offset + 3] >> 6) & 0x03)
+        header_size = 7 if (raw[offset + 1] & 0x01) else 9
+        frame_size = ((raw[offset + 3] & 0x03) << 11) | (raw[offset + 4] << 3) | (raw[offset + 5] >> 5)
+        if frequency_index != 3 or channels != 2 or profile != 1:
+            raise AssertionError("FFmpeg AAC fixture is not AAC-LC 48 kHz stereo")
+        current_asc = bytes((((profile + 1) << 3) | (frequency_index >> 1),
+                             ((frequency_index & 1) << 7) | (channels << 3)))
+        if asc is None:
+            asc = current_asc
+        elif asc != current_asc:
+            raise AssertionError("AAC AudioSpecificConfig changed inside one stream")
+        if frame_size <= header_size or offset + frame_size > len(raw):
+            raise AssertionError(f"invalid ADTS frame length at byte {offset}")
+        frames.append(raw[offset + header_size:offset + frame_size])
+        offset += frame_size
+    if offset != len(raw) or asc is None or len(frames) < 8:
+        raise AssertionError(f"AAC fixture parse incomplete: bytes={len(raw)} parsed={offset} frames={len(frames)}")
+    config_path = temp / "aac-audio-specific-config.bin"
+    config_path.write_bytes(asc)
+    frame_paths: list[pathlib.Path] = []
+    for index, frame in enumerate(frames):
+        path = temp / f"aac-access-unit-{index:04d}.bin"
+        path.write_bytes(frame)
+        frame_paths.append(path)
+    return config_path, frame_paths
+
+
 def main() -> int:
     for command in ("g++", "javac", "java", "ldconfig"):
         require(command)
@@ -104,6 +153,7 @@ def main() -> int:
             ROOT / "tests/jni/org/blink/app/capture/NativeVideoReceiver.java",
             ROOT / "tests/jni/JniStreamHarness.java",
             ROOT / "tests/jni/JniReceiverHarness.java",
+            ROOT / "tests/jni/JniAacHarness.java",
         ]
         subprocess.run(["javac", "-d", str(classes), *map(str, java_sources)], check=True)
 
@@ -149,6 +199,21 @@ def main() -> int:
         print(receiver_result.stdout.strip())
         print("Native responder -> JNI callbacks -> Java listener: PASS")
         print("Native sender -> Noise/BLP -> UDP -> native responder: PASS")
+
+        # Test 3: use genuine FFmpeg AAC-LC access units, not synthetic byte fixtures.
+        aac_fixture = make_aac_fixture(temp)
+        if aac_fixture is None:
+            print("SKIP real AAC/JNI transport fixture: ffmpeg not installed")
+        else:
+            config_path, frame_paths = aac_fixture
+            aac_result = subprocess.run([
+                "java", f"-Djava.library.path={lib_dir}", "-cp", str(classes),
+                "JniAacHarness", str(free_port()), str(config_path),
+                *map(str, frame_paths),
+            ], capture_output=True, text=True, timeout=20)
+            if aac_result.returncode != 0:
+                raise RuntimeError(f"real AAC JNI harness failed:\n{aac_result.stdout}\n{aac_result.stderr}")
+            print(aac_result.stdout.strip())
 
     print("JNI_SUITE_PASS (host Linux/JVM + loopback only; not Android runtime or Wi-Fi)")
     return 0

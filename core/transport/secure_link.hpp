@@ -12,6 +12,7 @@ struct PairingPolicy {
   std::chrono::milliseconds codeLifetime{600000};
   std::chrono::milliseconds rateWindow{60000};
   std::chrono::milliseconds rateCooldown{30000};
+  std::chrono::milliseconds rotationGrace{600000};
   size_t maxHelloPerAddress = 8;
   size_t maxHelloGlobal = 64;
 };
@@ -22,7 +23,8 @@ class Responder {
   using Clock = std::chrono::steady_clock;
   struct Pending { Session s; Clock::time_point t; sockaddr_in peer{}; };
   struct RateBucket { std::deque<Clock::time_point> attempts; Clock::time_point blockedUntil{}; };
-  Udp& u_; crypto::Key psk_{}; std::optional<Session> active_; std::deque<Pending> pend_;
+  Udp& u_; crypto::Key psk_{}; crypto::Key previousPsk_{}; bool previousPskValid_ = false;
+  Clock::time_point previousPskExpires_{}; std::optional<Session> active_; std::deque<Pending> pend_;
   std::deque<std::array<uint8_t, 32>> seenE_;
   std::unordered_map<uint32_t, RateBucket> perAddress_;
   std::deque<Clock::time_point> globalAttempts_;
@@ -78,23 +80,49 @@ class Responder {
     if (policy_.codeLifetime <= std::chrono::milliseconds::zero() ||
         policy_.rateWindow <= std::chrono::milliseconds::zero() ||
         policy_.rateCooldown < std::chrono::milliseconds::zero() ||
+        policy_.rotationGrace < std::chrono::milliseconds::zero() ||
         policy_.maxHelloPerAddress == 0 || policy_.maxHelloGlobal == 0)
       throw std::invalid_argument("invalid pairing policy");
   }
-  ~Responder() { crypto::wipe(psk_.data(), psk_.size()); }
+  ~Responder() {
+    crypto::wipe(psk_.data(), psk_.size());
+    crypto::wipe(previousPsk_.data(), previousPsk_.size());
+  }
   Responder(const Responder&) = delete;
   Responder& operator=(const Responder&) = delete;
   bool active() const { return active_ && active_->isOpen(); }
   const sockaddr_in& peer() const { return peer_; }
   const ResponderStats& stats() const { return st_; }
   bool send(const Packet& p) { return active() && u_.sendRaw(active_->seal(p), peer_); }
+  // The receiver may send small authenticated control messages back over the
+  // already paired session. Callers must serialize this with handle().
+  bool sendControl(const Bytes& payload) {
+    if (payload.empty() || payload.size() > 320 || !active()) return false;
+    Packet packet; packet.type = Control; packet.payload = payload;
+    return send(packet);
+  }
   // Rotate the one-time pairing secret. Existing established transport sessions remain live;
   // pending handshakes are discarded and cannot become active under the old code.
-  void rotateCode(const std::string& code) {
+  void rotateCode(const std::string& code, bool keepPreviousForReconnect = false) {
     crypto::Key fresh = pskFromCode(code);
+    if (keepPreviousForReconnect) {
+      crypto::wipe(previousPsk_.data(), previousPsk_.size());
+      previousPsk_ = psk_;
+      previousPskValid_ = true;
+      previousPskExpires_ = Clock::now() + policy_.rotationGrace;
+    } else {
+      crypto::wipe(previousPsk_.data(), previousPsk_.size());
+      previousPskValid_ = false;
+      previousPskExpires_ = Clock::time_point{};
+    }
     crypto::wipe(psk_.data(), psk_.size()); psk_ = fresh; crypto::wipe(fresh.data(), fresh.size());
     codeCreated_ = Clock::now(); codeExpired_ = false; pend_.clear(); seenE_.clear();
     perAddress_.clear(); globalAttempts_.clear();
+  }
+  void confirmCodeUpdate() {
+    crypto::wipe(previousPsk_.data(), previousPsk_.size());
+    previousPskValid_ = false;
+    previousPskExpires_ = Clock::time_point{};
   }
   bool pairingCodeActive() { return pairingOpen(Clock::now()); }
   std::optional<Session> takeSession() { auto s = std::move(active_); active_.reset(); return s; }
@@ -130,19 +158,38 @@ class Responder {
     }
     ++st_.rejected; return {};
   }
+  bool previousPairingOpen(Clock::time_point now) {
+    if (previousPskValid_ && now >= previousPskExpires_) {
+      crypto::wipe(previousPsk_.data(), previousPsk_.size());
+      previousPskValid_ = false;
+      previousPskExpires_ = Clock::time_point{};
+    }
+    return previousPskValid_;
+  }
   void onHello(const Packet& k, const sockaddr_in& from, Clock::time_point now) {
     if (k.payload.size() != 48) { ++st_.rejected; return; }
     std::array<uint8_t, 32> e{}; std::copy_n(k.payload.begin(), 32, e.begin());
     for (auto& s : seenE_) if (s == e) { ++st_.rejected; return; }
-    Noise nz(psk_); auto m2 = nz.respond(k.payload);
-    if (!m2) { ++st_.rejected; return; }
-    seenE_.push_back(e); if (seenE_.size() > 256) seenE_.pop_front();
-    ++st_.handshakes;
-    Packet a; a.type = Accept; a.payload = *m2; u_.send(a, from);
-    auto keys = nz.split();
-    pend_.push_back(Pending{Session(keys.second, keys.first), now, from});
-    crypto::wipe(keys.first.data(), keys.first.size()); crypto::wipe(keys.second.data(), keys.second.size());
-    while (pend_.size() > 4) pend_.pop_front();
+    auto finish = [&](Noise& nz) {
+      auto m2 = nz.respond(k.payload);
+      if (!m2) return false;
+      seenE_.push_back(e); if (seenE_.size() > 256) seenE_.pop_front();
+      ++st_.handshakes;
+      Packet a; a.type = Accept; a.payload = *m2; u_.send(a, from);
+      auto keys = nz.split();
+      pend_.push_back(Pending{Session(keys.second, keys.first), now, from});
+      crypto::wipe(keys.first.data(), keys.first.size()); crypto::wipe(keys.second.data(), keys.second.size());
+      while (pend_.size() > 4) pend_.pop_front();
+      crypto::wipe(m2->data(), m2->size());
+      return true;
+    };
+    Noise current(psk_);
+    if (finish(current)) return;
+    if (previousPairingOpen(now)) {
+      Noise previous(previousPsk_);
+      if (finish(previous)) return;
+    }
+    ++st_.rejected;
   }
 };
 

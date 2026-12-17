@@ -1,6 +1,6 @@
 # B-Link v0.4.2 development verification report
 
-Date: 2026-12-17  
+Date: 2026-12-17
 Scope: source changes, host Linux/JVM tests, static Android configuration audit.
 
 ## Implemented

@@ -1,5 +1,7 @@
 #include <jni.h>
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -7,6 +9,7 @@
 #include <thread>
 #include <vector>
 #include "core/transport/video_stream.hpp"
+#include "core/transport/audio_stream.hpp"
 
 namespace {
 using namespace blp;
@@ -18,15 +21,23 @@ struct NativeReceiver {
   jmethodID onState = nullptr;
   jmethodID onConfig = nullptr;
   jmethodID onFrame = nullptr;
+  jmethodID onAudioConfig = nullptr;
+  jmethodID onAudioFrame = nullptr;
   Udp udp;
   std::unique_ptr<Responder> responder;
   std::mutex responderMutex;
   VideoReassembler reassembler;
+  AudioFrameOrderGate audioOrder;
+  std::deque<std::chrono::steady_clock::time_point> controlSendTimes;
+  std::string pairingCode;
+  bool pairingCodeUpdatePending = false;
+  unsigned pairingCodeUpdateAttempts = 0;
+  std::chrono::steady_clock::time_point nextPairingCodeUpdate{};
   std::atomic<bool> running{true};
   std::thread worker;
 
   NativeReceiver(JNIEnv* env, uint16_t port, const std::string& code, jobject target)
-      : udp(port, "0.0.0.0") {
+      : udp(port, "0.0.0.0"), pairingCode(code) {
     if (code.empty() || !target) throw std::invalid_argument("pairing code and callback are required");
     if (env->GetJavaVM(&vm) != JNI_OK) throw std::runtime_error("could not obtain JavaVM");
     try {
@@ -41,7 +52,9 @@ struct NativeReceiver {
       onState = env->GetMethodID(callbackClass, "onNativeState", "(Ljava/lang/String;)V");
       onConfig = env->GetMethodID(callbackClass, "onNativeVideoConfig", "(II[B)V");
       onFrame = env->GetMethodID(callbackClass, "onNativeVideoFrame", "(JZ[B)V");
-      if (!onState || !onConfig || !onFrame || env->ExceptionCheck())
+      onAudioConfig = env->GetMethodID(callbackClass, "onNativeAudioConfig", "(II[B)V");
+      onAudioFrame = env->GetMethodID(callbackClass, "onNativeAudioFrame", "(J[B)V");
+      if (!onState || !onConfig || !onFrame || !onAudioConfig || !onAudioFrame || env->ExceptionCheck())
         throw std::runtime_error("receiver callback methods have incorrect signatures");
       responder = std::make_unique<Responder>(udp, code);
       worker = std::thread([this] { run(); });
@@ -111,21 +124,127 @@ struct NativeReceiver {
     detach(didAttach);
   }
 
+  void audioCallback(jmethodID method, jint sampleRate, jint channels, jlong pts,
+                     const Bytes& data, bool config) {
+    if (data.empty() || data.size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) return;
+    bool didAttach = false; JNIEnv* env = attach(didAttach);
+    if (!env) return;
+    jbyteArray array = env->NewByteArray(static_cast<jsize>(data.size()));
+    if (array) {
+      env->SetByteArrayRegion(array, 0, static_cast<jsize>(data.size()),
+                              reinterpret_cast<const jbyte*>(data.data()));
+      if (!env->ExceptionCheck()) {
+        if (config) env->CallVoidMethod(callback, method, sampleRate, channels, array);
+        else env->CallVoidMethod(callback, method, pts, array);
+      }
+      env->DeleteLocalRef(array);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    detach(didAttach);
+  }
+
+  // Repeat the rotated pairing secret over the authenticated session until the
+  // sender confirms receipt. The previous secret remains accepted during the
+  // short reconnect grace window, so a dropped update does not strand a client.
+  void sendPairingCodeUpdateLocked() {
+    if (!pairingCodeUpdatePending || pairingCodeUpdateAttempts >= 30 ||
+        std::chrono::steady_clock::now() < nextPairingCodeUpdate ||
+        !responder || !responder->active()) return;
+    Packet update;
+    update.type = Control;
+    update.payload = {'B', 'L', 'R', '1'};
+    update.payload.insert(update.payload.end(), pairingCode.begin(), pairingCode.end());
+    (void)responder->send(update);
+    crypto::wipe(update.payload.data(), update.payload.size());
+    ++pairingCodeUpdateAttempts;
+    // Retry quickly at first, then keep a low-rate retry alive until the peer
+    // acknowledges or the previous-key grace window expires.
+    nextPairingCodeUpdate = std::chrono::steady_clock::now() +
+        (pairingCodeUpdateAttempts < 30 ? std::chrono::seconds(1) : std::chrono::seconds(5));
+  }
+
   void run() {
+    using Clock = std::chrono::steady_clock;
     state("LISTENING");
+    auto lastAuthenticatedActivity = Clock::now();
+    bool everConnected = false;
+    bool reconnecting = false;
     sockaddr_in from{};
     while (running.load()) {
+      {
+        std::lock_guard<std::mutex> lock(responderMutex);
+        sendPairingCodeUpdateLocked();
+      }
       Bytes raw = udp.recvRaw(from);
       if (!running.load()) break;
-      if (raw.empty()) continue;
+      if (raw.empty()) {
+        if (everConnected && !reconnecting &&
+            Clock::now() - lastAuthenticatedActivity >= std::chrono::seconds(8)) {
+          reconnecting = true;
+          state("RECONNECTING");
+        }
+        continue;
+      }
       Responder::Event event;
       {
         std::lock_guard<std::mutex> lock(responderMutex);
         event = responder->handle(raw, from);
       }
       if (event.kind == Responder::Kind::Established) {
+        everConnected = true;
+        reconnecting = false;
+        lastAuthenticatedActivity = Clock::now();
         reassembler.reset();
+        audioOrder.reset();
+        {
+          std::lock_guard<std::mutex> lock(responderMutex);
+          nextPairingCodeUpdate = std::chrono::steady_clock::now();
+          sendPairingCodeUpdateLocked();
+        }
         state("CONNECTED");
+      }
+      if (event.packet) {
+        lastAuthenticatedActivity = Clock::now();
+        if (reconnecting) {
+          reconnecting = false;
+          state("CONNECTED");
+        }
+      }
+      if (event.packet && event.packet->type == Control &&
+          event.packet->payload == Bytes({'B', 'L', 'A', '1'})) {
+        std::lock_guard<std::mutex> lock(responderMutex);
+        pairingCodeUpdatePending = false;
+        pairingCodeUpdateAttempts = 0;
+        if (responder) responder->confirmCodeUpdate();
+        crypto::wipe(event.packet->payload.data(), event.packet->payload.size());
+      }
+      if (event.packet && event.packet->type == Ping) {
+        // Authenticated liveness probe. Echo only a small opaque token; this is
+        // never exposed to the application layer and is bound to the active peer.
+        Packet pong;
+        pong.type = Pong;
+        pong.payload = event.packet->payload;
+        {
+          std::lock_guard<std::mutex> lock(responderMutex);
+          if (responder && responder->active()) (void)responder->send(pong);
+        }
+        crypto::wipe(pong.payload.data(), pong.payload.size());
+        crypto::wipe(event.packet->payload.data(), event.packet->payload.size());
+      }
+      if (event.packet && event.packet->type == Audio) {
+        const Packet& audio = *event.packet;
+        const bool config = (audio.flags & kAudioFlagCodecConfig) != 0;
+        const bool validAudio = audio.codec == kAudioCodecAacLc && audio.payload.size() <= kMaxAudioAccessUnit &&
+            audio.width >= 8000 && audio.height >= 1 && audio.height <= 2 &&
+            (audio.flags & ~kAudioFlagCodecConfig) == 0 && audio.frame != 0;
+        if (validAudio) {
+          if (config && audio.payload.size() <= 64 && audioOrder.acceptConfig(audio.frame)) {
+            audioCallback(onAudioConfig, audio.width, audio.height, 0, audio.payload, true);
+          } else if (!config && audioOrder.acceptFrame(audio.frame)) {
+            audioCallback(onAudioFrame, 0, 0, static_cast<jlong>(audio.pts_us), audio.payload, false);
+          }
+        }
+        crypto::wipe(event.packet->payload.data(), event.packet->payload.size());
       }
       if (event.packet && event.packet->type == Video) {
         auto unit = reassembler.push(*event.packet);
@@ -143,7 +262,14 @@ struct NativeReceiver {
       }
       if (event.kind == Responder::Kind::Closed) {
         reassembler.reset();
+        lastAuthenticatedActivity = Clock::now();
+        reconnecting = false;
         state("DISCONNECTED");
+      }
+      if (everConnected && !reconnecting &&
+          Clock::now() - lastAuthenticatedActivity >= std::chrono::seconds(8)) {
+        reconnecting = true;
+        state("RECONNECTING");
       }
     }
     state("STOPPED");
@@ -152,8 +278,29 @@ struct NativeReceiver {
   bool rotatePairingCode(const std::string& code) {
     std::lock_guard<std::mutex> lock(responderMutex);
     if (!responder || !running.load()) return false;
-    responder->rotateCode(code);
+    const bool pairedSessionWasActive = responder->active();
+    crypto::wipe(pairingCode.data(), pairingCode.size());
+    pairingCode = code;
+    pairingCodeUpdatePending = pairedSessionWasActive;
+    pairingCodeUpdateAttempts = 0;
+    nextPairingCodeUpdate = std::chrono::steady_clock::now();
+    // Keep the immediately previous code for at most one rotation window, solely
+    // to recover if the authenticated update packet was lost during Wi-Fi loss.
+    responder->rotateCode(code, pairedSessionWasActive);
+    sendPairingCodeUpdateLocked();
     return true;
+  }
+
+  bool sendControl(const Bytes& payload) {
+    if (payload.empty() || payload.size() > 320 || !running.load()) return false;
+    std::lock_guard<std::mutex> lock(responderMutex);
+    const auto now = std::chrono::steady_clock::now();
+    while (!controlSendTimes.empty() && now - controlSendTimes.front() >= std::chrono::seconds(1))
+      controlSendTimes.pop_front();
+    if (controlSendTimes.size() >= 120) return false;
+    const bool sent = responder && responder->sendControl(payload);
+    if (sent) controlSendTimes.push_back(now);
+    return sent;
   }
 
   void stop() {
@@ -163,6 +310,8 @@ struct NativeReceiver {
     (void)udp.wake();
     if (worker.joinable()) worker.join();
     responder.reset();
+    crypto::wipe(pairingCode.data(), pairingCode.size());
+    pairingCode.clear();
   }
 };
 
@@ -218,6 +367,21 @@ Java_org_blink_app_capture_NativeVideoReceiver_nativeRotatePairingCode(
     std::fill(pairingCode.begin(), pairingCode.end(), '\0');
     return JNI_FALSE;
   }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_blink_app_capture_NativeVideoReceiver_nativeSendControl(
+    JNIEnv* env, jobject, jlong handle, jbyteArray payload) {
+  auto* receiver = reinterpret_cast<NativeReceiver*>(static_cast<intptr_t>(handle));
+  if (!receiver || !payload) return JNI_FALSE;
+  const jsize size = env->GetArrayLength(payload);
+  if (size < 12 || size > 57) return JNI_FALSE;
+  Bytes bytes(static_cast<size_t>(size));
+  env->GetByteArrayRegion(payload, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+  if (env->ExceptionCheck()) { env->ExceptionClear(); crypto::wipe(bytes.data(), bytes.size()); return JNI_FALSE; }
+  const bool sent = receiver->sendControl(bytes);
+  crypto::wipe(bytes.data(), bytes.size());
+  return sent ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL

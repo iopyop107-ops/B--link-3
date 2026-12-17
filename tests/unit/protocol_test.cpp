@@ -11,6 +11,16 @@ int main() {
   Bytes wire = encode(parts[0]);
   auto back = decode(wire.data(), wire.size());
   CHECK(back && back->width == 640 && back->payload == parts[0].payload);
+  Packet control; control.type = Control; control.payload = Bytes{1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  Bytes controlWire = encode(control);
+  auto controlBack = decode(controlWire.data(), controlWire.size());
+  CHECK(controlBack && controlBack->type == Control && controlBack->payload == control.payload);
+  for (uint8_t type : {static_cast<uint8_t>(Ping), static_cast<uint8_t>(Pong)}) {
+    Packet heartbeat; heartbeat.type = type; heartbeat.payload = Bytes{1,2,3,4,5,6,7,8};
+    Bytes heartbeatWire = encode(heartbeat);
+    auto heartbeatBack = decode(heartbeatWire.data(), heartbeatWire.size());
+    CHECK(heartbeatBack && heartbeatBack->type == type && heartbeatBack->payload == heartbeat.payload);
+  }
   CHECK(!decode(wire.data(), wire.size() - 1));
   wire[50] ^= 1;
   CHECK(!decode(wire.data(), wire.size()));

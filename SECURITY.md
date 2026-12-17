@@ -1,6 +1,6 @@
 # Security policy
 
-B-Link is an experimental local-network screen-streaming project. It is not yet
+B-Link Nova (B-Link protocol) is an experimental local-network screen-streaming project. It is not yet
 independently security-audited and has not completed physical-device validation.
 Do not use it for sensitive or high-risk content until that work is complete.
 

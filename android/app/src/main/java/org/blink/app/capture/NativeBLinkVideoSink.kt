@@ -10,6 +10,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicInteger
+import android.os.SystemClock
 
 /**
  * Encrypted, best-effort H.264 sender. A single bounded worker keeps UDP/JNI work
@@ -19,10 +22,13 @@ import java.util.concurrent.atomic.AtomicReference
 internal class NativeBLinkVideoSink(
     host: String,
     port: Int,
-    pairingCode: String
+    pairingCode: String,
+    private val onKeyFrameNeeded: () -> Unit = {}
 ) : EncodedFrameSink {
     private val transport = NativeVideoTransport()
-    private val queue = ArrayBlockingQueue<Runnable>(12)
+    // Keep only a very small amount of video ahead of the live edge. At 30 fps
+    // this bounds sender-side waiting to roughly 67 ms; overload enters IDR recovery.
+    private val queue = ArrayBlockingQueue<Runnable>(2)
     private val executor = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, queue) { runnable ->
         Thread(runnable, "B-Link-secure-video").apply { isDaemon = true }
     }
@@ -33,8 +39,13 @@ internal class NativeBLinkVideoSink(
     private var width = 0
     private var height = 0
     private var codecConfig: ByteArray? = null
-    private var waitForKeyFrame = false
-    private var frameCount = 0L
+    @Volatile private var codecConfigNeedsSend = false
+    private val recoveryGate = VideoRecoveryGate()
+    private val sentFrames = AtomicLong(0L)
+    private val droppedFrames = AtomicLong(0L)
+    private val sendFailures = AtomicLong(0L)
+    private val lastSuccessfulSendElapsedMs = AtomicLong(0L)
+    private val reconnectCount = AtomicInteger(0)
     @Volatile private var closed = false
 
     private class WipingByteArrayOutputStream : ByteArrayOutputStream() {
@@ -44,6 +55,7 @@ internal class NativeBLinkVideoSink(
     /** Owns short-lived encoded buffers and wipes them whether run or discarded. */
     private class SensitiveTask(
         private val buffers: List<ByteArray>,
+        val isVideoFrame: Boolean = false,
         private val action: () -> Unit
     ) : Runnable {
         private val consumed = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -64,24 +76,34 @@ internal class NativeBLinkVideoSink(
 
     init {
         executor.execute {
-            try {
-                val newHandle = transport.nativeConnect(host, port, pairingCode)
-                check(newHandle != 0L) { "Native secure connection returned an invalid handle" }
-                // close() may be requested while nativeConnect() is waiting for the
-                // receiver's handshake response. Never publish a late handle after
-                // shutdown; close it on this same serialized worker instead.
-                synchronized(nativeStateLock) {
-                    if (closed) {
-                        transport.nativeClose(newHandle)
-                    } else {
-                        handle = newHandle
-                    }
+            var lastError: Throwable? = null
+            // A receiver may still be opening or the Wi-Fi route may be settling.
+            // Retry the encrypted handshake with bounded exponential backoff while
+            // keeping MediaProjection setup alive; never downgrade to cleartext.
+            val delaysMs = longArrayOf(0L, 750L, 1_500L, 3_000L, 6_000L, 10_000L)
+            for ((attempt, delayMs) in delaysMs.withIndex()) {
+                if (closed) break
+                if (delayMs > 0L) try { Thread.sleep(delayMs) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
                 }
-            } catch (error: Throwable) {
-                connectionError.set(error)
-            } finally {
-                connected.countDown()
+                try {
+                    val newHandle = transport.nativeConnect(host, port, pairingCode)
+                    check(newHandle != 0L) { "Native secure connection returned an invalid handle" }
+                    synchronized(nativeStateLock) {
+                        if (closed) transport.nativeClose(newHandle) else handle = newHandle
+                    }
+                    lastError = null
+                    break
+                } catch (error: Throwable) {
+                    lastError = error
+                    Log.w(TAG, "Secure pairing attempt ${attempt + 1}/${delaysMs.size} failed", error)
+                }
             }
+            if (handle == 0L && !closed) {
+                connectionError.set(lastError ?: IllegalStateException("Secure pairing was cancelled"))
+            }
+            connected.countDown()
         }
     }
 
@@ -89,6 +111,15 @@ internal class NativeBLinkVideoSink(
         check(connected.await(timeout, unit)) { "Timed out while pairing with the B-Link receiver" }
         connectionError.get()?.let { throw IllegalStateException("Could not establish encrypted B-Link session", it) }
         check(handle != 0L) { "Encrypted B-Link session is unavailable" }
+    }
+
+    /** Non-blocking read from the native authenticated-control queue. */
+    @Synchronized
+    fun pollControl(): ByteArray? {
+        if (closed) return null
+        val current = handle
+        if (current == 0L) return null
+        return runCatching { transport.nativePollControl(current) }.getOrNull()
     }
 
     @Synchronized
@@ -108,13 +139,22 @@ internal class NativeBLinkVideoSink(
             try {
                 codecConfig?.fill(0)
                 codecConfig = configBytes.copyOf()
+                codecConfigNeedsSend = true
                 val formatWidth = width
                 val formatHeight = height
                 val formatConfig = configBytes.copyOf()
                 queueOrRecover(SensitiveTask(listOf(formatConfig)) {
-                    if (!transport.nativeSetFormat(handle, formatWidth, formatHeight, formatConfig)) {
+                    val configured = try {
+                        transport.nativeSetFormat(handle, formatWidth, formatHeight, formatConfig)
+                    } catch (error: Throwable) {
+                        Log.w(TAG, "Native codec-configuration send threw", error)
+                        false
+                    }
+                    codecConfigNeedsSend = !configured
+                    if (!configured) {
+                        sendFailures.incrementAndGet()
                         Log.e(TAG, "Failed to send encrypted H.264 codec configuration")
-                        synchronized(this) { waitForKeyFrame = true }
+                        enterRecovery()
                     }
                 }, isKeyFrame = false, includeConfig = false)
             } finally { configBytes.fill(0) }
@@ -130,31 +170,97 @@ internal class NativeBLinkVideoSink(
             val copy = data.copyOf()
             codecConfig?.fill(0)
             codecConfig = copy.copyOf()
+            codecConfigNeedsSend = true
             val formatWidth = width
             val formatHeight = height
             queueOrRecover(SensitiveTask(listOf(copy)) {
-                if (!transport.nativeSetFormat(handle, formatWidth, formatHeight, copy)) {
+                val configured = try {
+                    transport.nativeSetFormat(handle, formatWidth, formatHeight, copy)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "Native in-band codec-configuration send threw", error)
+                    false
+                }
+                codecConfigNeedsSend = !configured
+                if (!configured) {
+                    sendFailures.incrementAndGet()
                     Log.e(TAG, "Failed to send in-band AVC codec configuration")
-                    synchronized(this) { waitForKeyFrame = true }
+                    enterRecovery()
                 }
             }, isKeyFrame = false, includeConfig = false)
             return
         }
         if (codecConfig == null) {
+            droppedFrames.incrementAndGet()
             Log.e(TAG, "Dropping H.264 picture because encoder codec configuration is not available")
             return
         }
         val keyFrame = (flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-        if (waitForKeyFrame && !keyFrame) return
+        if (!recoveryGate.shouldQueue(keyFrame)) {
+            droppedFrames.incrementAndGet()
+            return
+        }
         val frame = data.copyOf()
-        queueOrRecover(SensitiveTask(listOf(frame)) {
-            if (!transport.nativeSendFrame(handle, frame, presentationTimeUs, keyFrame)) {
-                Log.w(TAG, "Encrypted video datagram send failed at frame $frameCount")
-                synchronized(this) { waitForKeyFrame = true }
+        queueOrRecover(SensitiveTask(listOf(frame), isVideoFrame = true) {
+            // A prior queued frame may fail after this task has entered the queue.
+            // Re-check recovery on the serialized sender worker before sending.
+            if (!recoveryGate.shouldSend(keyFrame)) {
+                droppedFrames.incrementAndGet()
+                return@SensitiveTask
+            }
+            if (keyFrame && codecConfigNeedsSend) {
+                val latestConfig = synchronized(this) {
+                    val cached = codecConfig?.copyOf()
+                    if (cached != null && width > 0 && height > 0) Triple(width, height, cached) else null
+                }
+                if (latestConfig == null) {
+                    droppedFrames.incrementAndGet()
+                    enterRecovery()
+                    return@SensitiveTask
+                }
+                val restored = try {
+                    transport.nativeSetFormat(handle, latestConfig.first, latestConfig.second, latestConfig.third)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "Could not restore H.264 codec configuration before keyframe", error)
+                    false
+                } finally {
+                    latestConfig.third.fill(0)
+                }
+                codecConfigNeedsSend = !restored
+                if (!restored) {
+                    sendFailures.incrementAndGet()
+                    droppedFrames.incrementAndGet()
+                    enterRecovery()
+                    return@SensitiveTask
+                }
+            }
+            val sent = try {
+                transport.nativeSendFrame(handle, frame, presentationTimeUs, keyFrame)
+            } catch (error: Throwable) {
+                Log.w(TAG, "Native video send threw at frame ${sentFrames.get()}", error)
+                false
+            }
+            if (recoveryGate.onSendResult(keyFrame, sent)) requestKeyFrameSafely()
+            if (!sent) {
+                sendFailures.incrementAndGet()
+                droppedFrames.incrementAndGet()
+                Log.w(TAG, "Encrypted video datagram send failed at frame ${sentFrames.get()}")
             } else {
-                frameCount++
+                sentFrames.incrementAndGet()
+                lastSuccessfulSendElapsedMs.set(SystemClock.elapsedRealtime())
             }
         }, isKeyFrame = keyFrame, includeConfig = true)
+    }
+
+    /** Sends a small AAC access unit directly through the authenticated session. */
+    @Synchronized
+    fun sendAudio(data: ByteArray, ptsUs: Long, sampleRate: Int, channels: Int, codecConfig: Boolean): Boolean {
+        if (closed || handle == 0L || data.isEmpty()) return false
+        return try {
+            transport.nativeSendAudio(handle, data, ptsUs, sampleRate, channels, codecConfig)
+        } catch (error: Throwable) {
+            Log.w(TAG, "Encrypted AAC audio send failed", error)
+            false
+        }
     }
 
     /** Call after MediaCodec has stopped, so no more callbacks can arrive. */
@@ -165,6 +271,7 @@ internal class NativeBLinkVideoSink(
         clearQueuedTasks() // discard stale queued pictures and wipe their owned buffers
         codecConfig?.fill(0)
         codecConfig = null
+        codecConfigNeedsSend = false
         synchronized(nativeStateLock) {
             // Keep nativeClose on the same single worker as connect/send. Calling it
             // concurrently could delete a NativeSender while another JNI call uses it.
@@ -182,49 +289,95 @@ internal class NativeBLinkVideoSink(
         executor.shutdown()
         // Do not use shutdownNow(): it can remove the queued nativeClose task if a
         // connect/send call is still in progress, leaking the native session handle.
-        val terminated = runCatching { executor.awaitTermination(8, TimeUnit.SECONDS) }.getOrDefault(false)
-        if (!terminated) {
-            Log.w(TAG, "Native sender is still completing orderly shutdown; cleanup remains queued")
+        // Native connect/send/close are serialized on this worker. Do not wait here:
+        // close() can be reached from Android lifecycle callbacks and must return promptly.
+        // shutdown() drains the queued nativeClose task after any in-flight send/connect.
+        Log.i(TAG, "Encrypted video sink closed; native cleanup queued; sent frames=${sentFrames.get()}")
+    }
+
+    private fun enterRecovery() {
+        if (recoveryGate.enterRecovery()) requestKeyFrameSafely()
+    }
+
+    private fun requestKeyFrameSafely() {
+        try {
+            onKeyFrameNeeded()
+        } catch (error: Throwable) {
+            Log.w(TAG, "Could not request an encoder keyframe during transport recovery", error)
         }
-        Log.i(TAG, "Encrypted video sink closed; sent frames=$frameCount")
+    }
+
+    fun snapshot(): VideoTransportSnapshot {
+        refreshReconnectCountOnSenderWorker()
+        return VideoTransportSnapshot(
+            queueDepth = queue.size,
+            queueCapacity = queue.size + queue.remainingCapacity(),
+            droppedFrames = droppedFrames.get(),
+            sendFailures = sendFailures.get(),
+            sentFrames = sentFrames.get(),
+            lastSuccessfulSendElapsedMs = lastSuccessfulSendElapsedMs.get(),
+            reconnectCount = reconnectCount.get()
+        )
+    }
+
+    /** JNI handle inspection is serialized with connect/send/close to prevent use-after-free. */
+    private fun refreshReconnectCountOnSenderWorker() {
+        if (closed) return
+        try {
+            executor.execute {
+                val current = handle
+                if (!closed && current != 0L) {
+                    runCatching { transport.nativeReconnectCount(current) }
+                        .onSuccess(reconnectCount::set)
+                        .onFailure { Log.w(TAG, "Could not read reconnect counter", it) }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // A saturated/closing queue must never affect the live video path.
+        }
     }
 
     private fun queueOrRecover(task: SensitiveTask, isKeyFrame: Boolean, includeConfig: Boolean) {
         if (closed) { task.cancel(); return }
-        if (waitForKeyFrame && !isKeyFrame) { task.cancel(); return }
+        if (!recoveryGate.shouldQueue(isKeyFrame)) {
+            task.cancel()
+            if (includeConfig) droppedFrames.incrementAndGet()
+            return
+        }
 
-        val recovering = waitForKeyFrame && isKeyFrame && includeConfig
+        val recovering = recoveryGate.requiresKeyFrame() && isKeyFrame && includeConfig
         if (recovering && !queueCodecConfig("before keyframe")) {
             // The queue may still contain stale dependent pictures. Wipe them and
             // retry configuration once before giving up on this IDR.
             clearQueuedTasks()
-            waitForKeyFrame = true
+            enterRecovery()
             if (closed || !queueCodecConfig("after clearing stale frames")) {
                 task.cancel()
+                if (!closed && includeConfig) droppedFrames.incrementAndGet()
                 return
             }
         }
 
-        if (executeSensitive(task)) {
-            if (isKeyFrame) waitForKeyFrame = false
+        if (executeSensitive(task, cancelOnReject = false)) {
             return
         }
 
         // The bounded queue is full. Drop queued dependent pictures, wiping their
         // buffers, then retry only a keyframe with codec configuration.
         clearQueuedTasks()
-        waitForKeyFrame = true
+        enterRecovery()
         if (!isKeyFrame || !includeConfig || closed) {
             task.cancel()
+            if (includeConfig) droppedFrames.incrementAndGet()
             return
         }
-        if (!queueCodecConfig("after queue overflow") || !executeSensitive(task)) {
+        if (!queueCodecConfig("after queue overflow") || !executeSensitive(task, cancelOnReject = false)) {
             task.cancel()
+            droppedFrames.incrementAndGet()
             clearQueuedTasks()
-            waitForKeyFrame = true
+            enterRecovery()
             return
         }
-        waitForKeyFrame = false
     }
 
     private fun queueCodecConfig(context: String): Boolean {
@@ -236,18 +389,30 @@ internal class NativeBLinkVideoSink(
             return false
         }
         val restore = SensitiveTask(listOf(config)) {
-            if (!transport.nativeSetFormat(handle, formatWidth, formatHeight, config))
+            val restored = try {
+                transport.nativeSetFormat(handle, formatWidth, formatHeight, config)
+            } catch (error: Throwable) {
+                Log.w(TAG, "Codec configuration restore threw: $context", error)
+                false
+            }
+            codecConfigNeedsSend = !restored
+            if (!restored) {
+                sendFailures.incrementAndGet()
+                enterRecovery()
                 Log.e(TAG, "Could not restore codec configuration $context")
+            }
         }
         return executeSensitive(restore)
     }
 
-    private fun executeSensitive(task: SensitiveTask): Boolean {
+    private fun executeSensitive(task: SensitiveTask, cancelOnReject: Boolean = true): Boolean {
         return try {
             executor.execute(task)
             true
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            task.cancel()
+            // A frame task may be retried after stale queued frames are cleared.
+            // Keep its owned buffers alive until the caller either retries or cancels it.
+            if (cancelOnReject) task.cancel()
             false
         }
     }
@@ -255,7 +420,9 @@ internal class NativeBLinkVideoSink(
     private fun clearQueuedTasks() {
         while (true) {
             val queued = queue.poll() ?: break
-            (queued as? SensitiveTask)?.cancel()
+            val task = queued as? SensitiveTask ?: continue
+            task.cancel()
+            if (task.isVideoFrame) droppedFrames.incrementAndGet()
         }
     }
 

@@ -8,7 +8,8 @@
 namespace blp {
 using Bytes = std::vector<uint8_t>;
 constexpr size_t kHeader = 40, kMaxPayload = 1200, kMaxFrame = 4u << 20;
-enum Type : uint8_t { Probe = 1, Announce, Hello, Accept, Video, Ack, Bye };
+enum Type : uint8_t { Probe = 1, Announce, Hello, Accept, Video, Ack, Bye, Control = 8, Audio = 9,
+  Ping = 10, Pong = 11 };
 struct Packet {
   uint8_t type = 0, codec = 0, flags = 0;
   uint32_t session = 0, seq = 0, frame = 0;
@@ -43,7 +44,8 @@ inline std::optional<Packet> decode(const uint8_t* d, size_t n) {
   k.frag = get(p, 2); k.frags = get(p, 2); k.pts_us = get(p, 8); k.codec = get(p, 1); k.flags = get(p, 1);
   k.width = get(p, 2); k.height = get(p, 2);
   size_t len = get(p, 2); uint32_t crc = get(p, 4);
-  if (len != n - kHeader || k.frag >= k.frags || k.type < Probe || k.type > Bye) return std::nullopt;
+  if (len != n - kHeader || k.frag >= k.frags || k.type < Probe ||
+      (k.type > Bye && k.type != Control && k.type != Audio && k.type != Ping && k.type != Pong)) return std::nullopt;
   Bytes copy(d, d + n);
   std::fill(copy.begin() + 36, copy.begin() + 40, 0);
   if (crc32(copy) != crc) return std::nullopt;

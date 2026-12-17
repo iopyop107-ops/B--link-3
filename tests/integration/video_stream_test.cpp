@@ -25,17 +25,74 @@ int main() {
     a.frame = 9; a.width = 640; a.height = 360; a.pts_us = 9000; a.frags = 2; a.frag = 1;
     a.payload = Bytes{4, 5, 6};
     CHECK(!re.push(a));
+    CHECK(re.pending() == 1 && re.pendingBytes() == 3);
     CHECK(!re.push(a)); // duplicate fragment
+    CHECK(re.pendingBytes() == 3); // duplicates never inflate accounting
     Packet b = a; b.frag = 0; b.payload = Bytes{1, 2, 3};
     auto assembled = re.push(b);
     CHECK(assembled && assembled->data == Bytes({1, 2, 3, 4, 5, 6}));
     CHECK(assembled->frame == 9 && assembled->width == 640);
+    CHECK(re.pending() == 0 && re.pendingBytes() == 0);
     Packet newer = a; newer.frame = 10; newer.frag = 0; newer.flags = 0; newer.payload = Bytes{7};
     CHECK(!re.push(newer));
     newer.frag = 1; newer.width = 800; // conflicting metadata invalidates partial frame
     CHECK(!re.push(newer));
     CHECK(re.pending() == 0);
   }
+  // Partial access units are bounded by count, aggregate bytes and age.
+  {
+    VideoReassembler bounded;
+    Packet partial; partial.type = Video; partial.codec = kVideoCodecH264;
+    partial.flags = kVideoFlagKeyFrame; partial.width = 640; partial.height = 360;
+    partial.frags = 2; partial.frag = 0; partial.payload = Bytes{0x01, 0x02};
+    for (uint32_t frame = 1; frame <= 5; ++frame) {
+      partial.frame = frame; partial.pts_us = frame * 1000;
+      CHECK(!bounded.push(partial));
+    }
+    CHECK(bounded.pending() == 4);
+    CHECK(bounded.pendingBytes() == 8);
+    CHECK(bounded.evictedFrames() == 1);
+    CHECK(bounded.pendingBytes() <= kMaxVideoQueueBytes);
+
+    Packet oversized = partial; oversized.frame = 6;
+    oversized.payload.assign(kVideoPayload + 1, 0x55);
+    CHECK(!bounded.push(oversized));
+    CHECK(bounded.pending() == 4 && bounded.pendingBytes() == 8);
+  }
+  {
+    VideoReassembler byteBounded(std::chrono::minutes(1));
+    Packet partial; partial.type = Video; partial.codec = kVideoCodecH264;
+    partial.flags = kVideoFlagKeyFrame; partial.width = 1920; partial.height = 1080;
+    partial.frags = 3000; partial.payload.assign(1000, 0x66);
+    for (uint32_t frame = 1; frame <= 3; ++frame) {
+      partial.frame = frame; partial.pts_us = frame * 33333;
+      for (uint16_t frag = 0; frag < 2999; ++frag) {
+        partial.frag = frag;
+        CHECK(!byteBounded.push(partial));
+        CHECK(byteBounded.pendingBytes() <= kMaxVideoQueueBytes);
+      }
+    }
+    CHECK(byteBounded.pending() == 2);
+    CHECK(byteBounded.pendingBytes() <= kMaxVideoQueueBytes);
+    CHECK(byteBounded.evictedFrames() >= 1);
+  }
+  {
+    VideoReassembler expiring(std::chrono::milliseconds(20));
+    Packet partial; partial.type = Video; partial.codec = kVideoCodecH264;
+    partial.flags = kVideoFlagKeyFrame; partial.width = 320; partial.height = 180;
+    partial.frags = 2; partial.frag = 0; partial.payload = Bytes{0x10, 0x20, 0x30};
+    partial.frame = 1; partial.pts_us = 1000;
+    CHECK(!expiring.push(partial));
+    CHECK(expiring.pending() == 1 && expiring.pendingBytes() == 3);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    partial.frame = 2; partial.pts_us = 2000;
+    CHECK(!expiring.push(partial));
+    CHECK(expiring.pending() == 1 && expiring.pendingBytes() == 3);
+    CHECK(expiring.expiredFrames() == 1);
+    expiring.reset();
+    CHECK(expiring.pending() == 0 && expiring.pendingBytes() == 0);
+  }
+
   Udp receiver(0, "127.0.0.1");
   const uint16_t port = receiver.port();
   const std::string code = newCode();
@@ -111,6 +168,29 @@ int main() {
   CHECK(packetSequences.size() == 20);
   CHECK(std::set<uint32_t>(packetSequences.begin(), packetSequences.end()).size() == packetSequences.size());
   CHECK(packetSequences.front() == 0 && packetSequences.back() == packetSequences.size() - 1);
+
+  // Large access units are emitted one fragment at a time so a caller may
+  // interleave AAC/control records without holding the Noise session lock for
+  // an entire 1080p/4K frame.
+  {
+    Bytes large = fixture(kVideoPayload * 3 + 17, 41);
+    std::vector<std::string> order;
+    std::vector<Packet> fragments;
+    const bool ok = sendH264AccessUnitPackets(
+        [&](Packet& packet) {
+          order.push_back("video:" + std::to_string(packet.frag));
+          fragments.push_back(packet);
+          if (packet.frag == 0) order.push_back("audio"); // caller can send AAC here
+          return true;
+        }, large.data(), large.size(), 77, 123456, 1920, 1080, kVideoFlagKeyFrame);
+    CHECK(ok);
+    CHECK(fragments.size() == 4);
+    CHECK(fragments[0].frag == 0 && fragments[0].frags == 4);
+    CHECK(fragments[3].frag == 3 && fragments[3].payload.size() == 17);
+    CHECK(order.size() == 5 && order[0] == "video:0" && order[1] == "audio" && order[2] == "video:1");
+    CHECK(fragments[0].frame == 77 && fragments[3].pts_us == 123456);
+    CHECK(fragments[0].payload.size() == kVideoPayload && fragments[1].payload.size() == kVideoPayload);
+  }
 
   // Validate the encrypted record budget and reject malformed video metadata.
   crypto::Key tx{}, rx{}; crypto::random(tx.data(), tx.size()); crypto::random(rx.data(), rx.size());

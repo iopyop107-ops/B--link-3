@@ -1,0 +1,31 @@
+B-Link Nova 0.9.0-dev — نشر تحديث الواجهة والهوية
+
+1) نزّل B-Link-v0.9.0-dev.zip وB-Link-v0.9.0-TERMUX-UPLOAD.sh إلى مجلد Downloads.
+2) افتح Termux ونفّذ:
+   pkg update
+   pkg install git unzip
+   termux-setup-storage
+3) شغّل:
+   bash ~/storage/downloads/B-Link-v0.9.0-TERMUX-UPLOAD.sh
+4) راجع الملفات وملخص commit. اكتب y فقط بعد التأكد والموافقة.
+
+المستودع: https://github.com/iopyop107-ops/B--link-3
+
+ينشر السكربت شجرة المصدر كاملة إلى main بعد موافقتك. لا يستخدم force-push ولا يحتوي GitHub token. ينشر المصدر فقط ولا يبني APK أو مثبت الحاسوب.
+
+الجديد في 0.9.0-dev:
+- الاسم والهوية البصرية B-Link Nova مع شعار مشترك للهواتف والحاسوب.
+- أيقونة Android جديدة واسم حزمة العرض B-Link Nova، مع الاحتفاظ بمعرّف الحزمة والبروتوكول السابق للتوافق.
+- واجهة Android أوضح: إرسال/استقبال بارزان ودليل استخدام سريع.
+- واجهة الحاسوب بصفحات قابلة للتمرير واختصارات رئيسية وسجل تشخيص مخفي افتراضياً.
+- إعدادات البناء ثابتة على versionCode 18 وversionName 0.9.0-brand-refresh-dev.
+
+الفحوص المحلية:
+- Python syntax: PASS.
+- Android build-config/static contracts: 98/98 PASS.
+- اختبارات desktop input/media/viewer + brand UI تُشغّل بشكل منفصل.
+
+حدود التحقق:
+- يلزم Gradle/Android SDK أو GitHub Actions لبناء APK جديد.
+- لا تزال مراجعة شكل الواجهة بصرياً على هاتف فعلي وحواسيب Windows/macOS مطلوبة.
+- سكربت النشر لا يبني APK أو مثبت Desktop.

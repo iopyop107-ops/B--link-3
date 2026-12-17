@@ -9,7 +9,7 @@ if [ "$BACKEND" = monocypher ]; then
   gcc -O2 -c $D/monocypher.c -o build/monocypher.o
   FLAGS="$FLAGS -DBLP_MONOCYPHER -I$D"; LIBS=build/monocypher.o
 fi
-for t in unit/protocol_test unit/security_test integration/link_test; do
+for t in unit/protocol_test unit/security_test unit/audio_stream_test integration/link_test; do
   g++ $FLAGS tests/$t.cpp $LIBS -o build/$(basename $t)
   ./build/$(basename $t)
 done
@@ -49,8 +49,27 @@ else
 fi
 python3 -u tests/sim/two_virtual_devices.py
 if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+  bash tests/audio/aac_quality_loopback.sh
   python3 -u tests/e2e/real_h264_loopback.py
 else
   echo "skip  real H.264 loopback test (ffmpeg/ffprobe not installed)"
 fi
 python3 -u tests/android/android_build_config_test.py
+# The live desktop Annex-B pipe parser is a small, dependency-free host test.
+g++ $FLAGS tests/unit/h264_stream_reader_test.cpp -o build/h264_stream_reader_test
+./build/h264_stream_reader_test
+bash tests/android/pairing_qr_codec_stub_test.sh
+sh tests/android/run_adaptive_bitrate_test.sh
+python3 -u tests/desktop/desktop_media_command_test.py
+python3 -u tests/desktop/remote_input_protocol_test.py
+python3 -u tests/desktop/remote_input_pipe_test.py
+python3 -u tests/desktop/remote_input_controller_test.py
+python3 -u tests/desktop/viewer_session_test.py
+python3 -u tests/desktop/brand_ui_test.py
+python3 -u tests/desktop/arabic_layout_test.py
+if command -v kotlinc >/dev/null 2>&1; then
+  bash tests/android/run_accessibility_service_stub_test.sh
+  bash tests/android/recording_muxer_stub_compile.sh
+else
+  echo "skip  Kotlin Android stub tests (kotlinc not installed)"
+fi
