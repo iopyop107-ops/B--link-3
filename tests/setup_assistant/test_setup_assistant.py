@@ -84,7 +84,7 @@ class PlatformTests(unittest.TestCase):
     def test_linux_full_install_plan_contains_required_native_packages_once(self) -> None:
         system = SystemInfo("linux", "Ubuntu", "24.04", "x86_64", "ubuntu", "apt-get", True)
         with mock.patch("setup_assistant.platforms.shutil.which", return_value="/usr/bin/apt-get"), \
-             mock.patch("setup_assistant.platforms.os.geteuid", return_value=0):
+             mock.patch("setup_assistant.platforms.os.geteuid", return_value=0, create=True):
             commands = package_plan(system, ["python", "cmake", "compiler", "libsodium", "ffmpeg"])
         packages = commands[1][4:]
         self.assertEqual(len(packages), len(set(packages)))
