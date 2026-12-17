@@ -1,6 +1,7 @@
 package org.blink.app
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import android.app.AlertDialog
 import android.Manifest
 import android.content.pm.PackageManager
@@ -36,14 +37,16 @@ import android.widget.TextView
 import org.blink.app.capture.CaptureService
 import org.blink.app.capture.VideoQualityProfile
 import org.blink.app.capture.AudioStreamProfile
-import com.google.zxing.integration.android.IntentIntegrator
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import java.net.Inet4Address
 import java.util.ArrayDeque
 import java.util.LinkedHashMap
 
 /** B-Link Nova home screen: guided sender setup, capture quality and explicit remote-control consent. */
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
     private lateinit var status: TextView
+    private lateinit var stopButton: Button
     private lateinit var projectionManager: MediaProjectionManager
     private lateinit var receiverHost: EditText
     private lateinit var receiverPort: EditText
@@ -64,6 +67,21 @@ class MainActivity : Activity() {
     private val pendingNsdResolves = ArrayDeque<NsdServiceInfo>()
     private var resolvingNsdServiceName: String? = null
     private var statusReceiverRegistered = false
+    private val capturePermissionLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        handleCapturePermissionResult(result.resultCode, result.data)
+    }
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        handleQrScanResult(result.contents)
+    }
+    private val audioPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) requestProjectionPermission()
+        else status.text = "لم تمنح إذن الصوت؛ سيبقى بث الفيديو فقط متاحاً."
+    }
+    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) {
+            status.text = "الإشعارات غير مسموحة. سيبقى البث ممكناً، لكن قد لا يظهر إشعار التحكم في درج الإشعارات."
+        }
+    }
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -78,6 +96,8 @@ class MainActivity : Activity() {
             if (intent?.action != CaptureService.ACTION_STATUS) return
             val message = intent.getStringExtra(CaptureService.EXTRA_STATUS) ?: return
             status.text = message
+            val active = intent.getBooleanExtra(CaptureService.EXTRA_IS_ACTIVE, CaptureService.isActive)
+            updateCaptureUi(active, message)
             val enabled = prefs.getBoolean(KEY_SOUND, true)
             when {
                 message.contains("Secure connection established", true) ||
@@ -99,6 +119,9 @@ class MainActivity : Activity() {
             registerReceiver(captureStatusReceiver, filter)
         }
         statusReceiverRegistered = true
+        val active = CaptureService.isActive
+        val last = CaptureService.lastStatus
+        updateCaptureUi(active, last)
     }
 
     override fun onStop() {
@@ -108,6 +131,22 @@ class MainActivity : Activity() {
         }
         stopDiscovery()
         super.onStop()
+    }
+
+
+    private fun updateCaptureUi(active: Boolean, message: String) {
+        if (!::status.isInitialized || !::stopButton.isInitialized) return
+        if (message.isNotBlank()) status.text = message
+        stopButton.visibility = if (active) View.VISIBLE else View.GONE
+        stopButton.isEnabled = active
+    }
+
+    private fun requestNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        if (prefs.getBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, false)) return
+        prefs.edit().putBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, true).apply()
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     override fun onDestroy() {
@@ -121,6 +160,7 @@ class MainActivity : Activity() {
         window.statusBarColor = Color.rgb(11, 18, 32)
         window.navigationBarColor = Color.rgb(11, 18, 32)
         buildHomeScreen()
+        requestNotificationPermissionOnce()
     }
 
     private fun buildHomeScreen() {
@@ -186,11 +226,13 @@ class MainActivity : Activity() {
         primaryActions.addView(actionButton("استقبال شاشة على هذا الهاتف", Color.rgb(37, 53, 75)) {
             startActivity(Intent(this@MainActivity, ReceiverActivity::class.java))
         }, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginStart = dp(6) })
-        root.addView(primaryActions, matchWrap(dp(12)))
-        root.addView(actionButton("إيقاف البث الحالي", Color.rgb(94, 43, 54)) {
+        root.addView(primaryActions, matchWrap(12))
+        stopButton = actionButton("إيقاف البث الحالي", Color.rgb(94, 43, 54)) {
             startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
-            status.text = "تم إرسال طلب إيقاف البث والتسجيل."
-        }, matchWrap(dp(8)))
+            status.text = "جارٍ إيقاف البث والتسجيل…"
+        }
+        stopButton.visibility = View.GONE
+        root.addView(stopButton, matchWrap(8))
 
         val quickConnectCard = card()
         quickConnectCard.addView(text("الاتصال السريع", 13f, Color.WHITE, true))
@@ -198,7 +240,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), 0, dp(8))
         })
         quickConnectCard.addView(actionButton("مسح QR والاقتران الآن", ACCENT) { startQrScan() }, matchWrap())
-        root.addView(quickConnectCard, matchWrap(dp(12)))
+        root.addView(quickConnectCard, matchWrap(12))
 
         val discoveryCard = card()
         discoveryCard.addView(text("الأجهزة المتاحة على الشبكة", 13f, Color.WHITE, true))
@@ -208,9 +250,9 @@ class MainActivity : Activity() {
         discoveryButton = searchDevicesButton
         discoveryCard.addView(searchDevicesButton, matchWrap())
         discoveredDevices = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        discoveryCard.addView(discoveredDevices, matchWrap(dp(6)))
+        discoveryCard.addView(discoveredDevices, matchWrap(6))
         discoveryCard.addView(text("الاكتشاف لا يرسل رمز الاقتران؛ امسح QR من الجهاز المطلوب لإثبات امتلاك رمز الاتصال المؤقت.", 11f, MUTED))
-        root.addView(discoveryCard, matchWrap(dp(12)))
+        root.addView(discoveryCard, matchWrap(12))
 
         val connectCard = card()
         connectCard.addView(text("الاتصال اليدوي · عند تعذر مسح QR", 13f, Color.WHITE, true))
@@ -229,11 +271,11 @@ class MainActivity : Activity() {
             filters = arrayOf(InputFilter.LengthFilter(24))
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         }
-        connectCard.addView(receiverHost, matchWrap(dp(8)))
-        connectCard.addView(receiverPort, matchWrap(dp(8)))
-        connectCard.addView(pairingCode, matchWrap(dp(8)))
+        connectCard.addView(receiverHost, matchWrap(8))
+        connectCard.addView(receiverPort, matchWrap(8))
+        connectCard.addView(pairingCode, matchWrap(8))
         makeCollapsible(connectCard, initiallyExpanded = false)
-        root.addView(connectCard, matchWrap(dp(14)))
+        root.addView(connectCard, matchWrap(14))
 
         val qualityCard = card()
         qualityCard.addView(text("جودة الصورة والفيديو", 13f, Color.WHITE, true))
@@ -245,6 +287,14 @@ class MainActivity : Activity() {
                 VideoQualityProfile.values().map { it.title })
             val saved = VideoQualityProfile.fromName(prefs.getString(KEY_QUALITY, VideoQualityProfile.BALANCED.name))
             setSelection(VideoQualityProfile.values().indexOf(saved))
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    VideoQualityProfile.values().getOrNull(position)?.let { profile ->
+                        prefs.edit().putString(KEY_QUALITY, profile.name).apply()
+                    }
+                }
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+            }
         }
         qualityCard.addView(qualitySpinner, matchWrap())
         soundSwitch = Switch(this).apply {
@@ -253,16 +303,16 @@ class MainActivity : Activity() {
             isChecked = prefs.getBoolean(KEY_SOUND, true)
             setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(KEY_SOUND, checked).apply() }
         }
-        qualityCard.addView(soundSwitch, matchWrap(dp(8)))
+        qualityCard.addView(soundSwitch, matchWrap(8))
         recordSwitch = Switch(this).apply {
             text = "تسجيل البث محلياً بصيغة MP4"
             setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean(KEY_RECORD, false)
             setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(KEY_RECORD, checked).apply() }
         }
-        qualityCard.addView(recordSwitch, matchWrap(dp(8)))
+        qualityCard.addView(recordSwitch, matchWrap(8))
         qualityCard.addView(text("يمكن التسجيل أثناء البث دون إعادة ترميز الفيديو. تُحفظ الملفات داخل مجلد Movies الخاص بالتطبيق.", 11f, MUTED))
-        root.addView(qualityCard, matchWrap(dp(14)))
+        root.addView(qualityCard, matchWrap(14))
 
         val audioCard = card()
         audioCard.addView(text("الصوت وجودته", 13f, Color.WHITE, true))
@@ -292,12 +342,12 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean(KEY_AUDIO_ENHANCEMENT, checked).apply()
             }
         }
-        audioCard.addView(audioEnhancementSwitch, matchWrap(dp(8)))
+        audioCard.addView(audioEnhancementSwitch, matchWrap(8))
         audioCard.addView(text("يرفع مستوى المقاطع الهادئة تدريجياً، ويضغط الذروات العالية لتقليل التشويه. قد يختلف الصوت حسب التطبيق الذي يسمح Android بالتقاطه.", 12f, MUTED).apply {
             setPadding(0, dp(5), 0, 0)
         })
         makeCollapsible(audioCard, initiallyExpanded = false)
-        root.addView(audioCard, matchWrap(dp(14)))
+        root.addView(audioCard, matchWrap(14))
 
         val remoteCard = card()
         remoteCard.addView(text("التحكم عن بُعد", 13f, Color.WHITE, true))
@@ -321,7 +371,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        remoteCard.addView(remoteControlSwitch, matchWrap(dp(4)))
+        remoteCard.addView(remoteControlSwitch, matchWrap(4))
         remoteCard.addView(text("التحكم متوقف افتراضياً. فعّله فقط لجهاز وشخص تثق بهما.", 12f, WARNING).apply {
             setPadding(0, dp(5), 0, 0)
         })
@@ -330,18 +380,19 @@ class MainActivity : Activity() {
         })
         remoteCard.addView(actionButton("إعداد لوحة مفاتيح B-Link Nova", Color.rgb(42, 91, 145)) {
             runCatching { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
-        }, matchWrap(dp(5)))
+        }, matchWrap(5))
         remoteCard.addView(actionButton("اختيار لوحة المفاتيح", Color.rgb(35, 72, 110)) {
             val manager = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
             runCatching { manager.showInputMethodPicker() }
-        }, matchWrap(dp(5)))
+        }, matchWrap(5))
         makeCollapsible(remoteCard, initiallyExpanded = false)
-        root.addView(remoteCard, matchWrap(dp(14)))
+        root.addView(remoteCard, matchWrap(14))
 
         root.addView(text("ملاحظة: يجب أن يكون الهاتفان على شبكة Wi-Fi أو نقطة اتصال واحدة. لا يحتاج B-Link Nova إلى بيانات الهاتف أو الإنترنت.", 12f, MUTED).apply {
             setPadding(dp(2), dp(16), dp(2), 0)
         })
         setContentView(scroll)
+        UiKit.applyInsets(this, root)
     }
 
     private fun showQuickGuide() {
@@ -377,6 +428,11 @@ class MainActivity : Activity() {
     }
 
     private fun requestCapture() {
+        if (CaptureService.isActive) {
+            status.text = "هناك جلسة بث أو تسجيل نشطة بالفعل. أوقفها أولاً قبل بدء جلسة جديدة."
+            updateCaptureUi(true, status.text.toString())
+            return
+        }
         val host = receiverHost.text.toString().trim()
         val rawPort = receiverPort.text.toString().trim()
         val rawCode = pairingCode.text.toString().trim()
@@ -413,7 +469,7 @@ class MainActivity : Activity() {
             }
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 status.text = "اسمح بإذن الصوت حتى يتمكن Android من التقاط صوت التطبيقات المسموح به."
-                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO_PERMISSION)
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 return
             }
         }
@@ -422,40 +478,27 @@ class MainActivity : Activity() {
 
     private fun requestProjectionPermission() {
         status.text = "في انتظار إذن مشاركة الشاشة من Android…"
-        startActivityForResult(projectionManager.createScreenCaptureIntent(), REQUEST_CAPTURE)
+        capturePermissionLauncher.launch(projectionManager.createScreenCaptureIntent())
     }
 
-    @Deprecated("Uses the platform permission result contract for API 26 compatibility")
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQUEST_AUDIO_PERMISSION) return
-        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) requestProjectionPermission()
-        else status.text = "لم تمنح إذن الصوت؛ سيبقى بث الفيديو فقط متاحاً. فعّل نقل الصوت ثم اسمح بالإذن لإعادة المحاولة."
-    }
-
-    @Deprecated("Uses the platform screen-capture result contract for API 26 compatibility")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == IntentIntegrator.REQUEST_CODE) {
-            val scan = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
-            val contents = scan?.contents
-            if (contents.isNullOrBlank()) {
-                status.text = "تم إلغاء مسح QR. لم يبدأ أي اتصال."
-                return
-            }
-            val pairing = runCatching { PairingQrCodec.decode(contents) }
-            pairing.onSuccess { parsed ->
-                receiverHost.setText(parsed.host)
-                receiverPort.setText(parsed.port.toString())
-                pairingCode.setText(parsed.code)
-                status.text = "تم التحقق من QR. في انتظار موافقتك على مشاركة الشاشة…"
-                requestCapture()
-            }.onFailure { error ->
-                status.text = "QR غير صالح: ${error.message ?: "تعذر قراءة بيانات الاقتران"}"
-            }
+    private fun handleQrScanResult(contents: String?) {
+        if (contents.isNullOrBlank()) {
+            status.text = "تم إلغاء مسح QR. لم يبدأ أي اتصال."
             return
         }
-        if (requestCode != REQUEST_CAPTURE) return
+        val pairing = runCatching { PairingQrCodec.decode(contents) }
+        pairing.onSuccess { parsed ->
+            receiverHost.setText(parsed.host)
+            receiverPort.setText(parsed.port.toString())
+            pairingCode.setText(parsed.code)
+            status.text = "تم التحقق من QR. في انتظار موافقتك على مشاركة الشاشة…"
+            requestCapture()
+        }.onFailure { error ->
+            status.text = "QR غير صالح: ${error.message ?: "تعذر قراءة بيانات الاقتران"}"
+        }
+    }
+
+    private fun handleCapturePermissionResult(resultCode: Int, data: Intent?) {
         if (resultCode != RESULT_OK || data == null) {
             status.text = "تم رفض إذن مشاركة الشاشة. لم يبدأ التسجيل أو البث."
             return
@@ -497,13 +540,13 @@ class MainActivity : Activity() {
 
     private fun startQrScan() {
         runCatching {
-            IntentIntegrator(this).apply {
-                setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+            val options = ScanOptions().apply {
+                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                 setPrompt("وجّه الكاميرا نحو رمز B-Link Nova الظاهر على الهاتف المستقبل")
                 setBeepEnabled(false)
                 setOrientationLocked(false)
-                initiateScan()
             }
+            qrScanLauncher.launch(options)
         }.onFailure { error ->
             status.text = "تعذر تشغيل ماسح QR: ${error.message ?: "خطأ في الكاميرا"}"
         }
@@ -757,8 +800,8 @@ class MainActivity : Activity() {
             receiverPort.setText(device.port.toString())
             status.text = "تم اختيار ${device.name}. امسح QR الظاهر على هذا المستقبل لإثبات رمز الاقتران."
             startQrScan()
-        }, matchWrap(dp(5)))
-        discoveredDevices.addView(row, matchWrap(dp(7)))
+        }, matchWrap(5))
+        discoveredDevices.addView(row, matchWrap(7))
     }
 
     private fun renderDiscoveredDevices() {
@@ -839,8 +882,8 @@ class MainActivity : Activity() {
 
     private fun text(value: String, size: Float, color: Int, bold: Boolean = false): TextView = TextView(this).apply {
         text = value
-        textSize = size
-        setTextColor(color)
+        textSize = maxOf(size, 12f)
+        setTextColor(if (color == MUTED) 0xFFB8C7D9.toInt() else color)
         if (bold) setTypeface(typeface, Typeface.BOLD)
     }
 
@@ -868,11 +911,11 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_CAPTURE = 4107
-        private const val REQUEST_AUDIO_PERMISSION = 4108
         private const val DEFAULT_PORT = 47000
         private const val NSD_SERVICE_TYPE = "_blink._udp."
         private const val PREFS = "blink_settings"
         private const val KEY_QUALITY = "quality_profile"
+        private const val KEY_NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
         private const val KEY_REMOTE = "remote_control_enabled"
         private const val KEY_SOUND = "sound_alerts_enabled"
         private const val KEY_AUDIO_STREAM = "system_audio_stream_enabled"
@@ -882,7 +925,7 @@ class MainActivity : Activity() {
         private const val KEY_RECEIVER_HOST = "last_receiver_host"
         private const val KEY_RECEIVER_PORT = "last_receiver_port"
         private const val CARD = 0xFF142236.toInt()
-        private const val MUTED = 0xFF9FB0C4.toInt()
+        private const val MUTED = 0xFFB8C7D9.toInt()
         private const val ACCENT = 0xFF20BFD8.toInt()
         private const val WARNING = 0xFFFFC16B.toInt()
     }

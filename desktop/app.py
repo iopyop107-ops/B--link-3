@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B-Link Nova Desktop 0.9.0-dev.
+"""B-Link Nova Desktop 0.9.1-dev.
 
 Tkinter front end for the shared authenticated BLP/Noise C++ transport.
 Live screen capture and embedded preview use FFmpeg; pairing is local-network-only.
@@ -56,7 +56,7 @@ from remote_input import (
     ControlPipeWriter, encode_key, encode_system, encode_text, encode_touch,
 )
 
-APP_VERSION = "0.9.0-dev"
+APP_VERSION = "0.9.1-dev"
 DEFAULT_PORT = 47000
 SERVICE_TYPE = "_blink._udp.local."
 BG = "#080f1d"

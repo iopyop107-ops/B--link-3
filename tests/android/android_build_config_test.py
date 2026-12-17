@@ -50,8 +50,8 @@ check(bool(agp and agp.group(1) == "8.6.1"), "AGP is pinned to 8.6.1")
 check(bool(kgp and kgp.group(1) == "2.1.20"), "Kotlin Gradle Plugin 2.1.20 supports the selected AGP/Gradle line")
 check(bool(gradle and gradle.group(1) == "8.7"), "Gradle 8.7 matches the AGP 8.6 minimum")
 check(bool(ndk and ndk.group(1) == "27.2.12479018" and ndk.group(1) in workflow), "Android NDK version is consistent between Gradle and CI")
-check("versionCode 18" in app_gradle and "versionName '0.9.0-brand-refresh-dev'" in app_gradle,
-      "Android package version is bumped to 0.9.0-dev without reusing an APK version code")
+check("versionCode 19" in app_gradle and "versionName '0.9.1-stability-fixes-dev'" in app_gradle,
+      "Android package version is bumped to 0.9.1-dev without reusing an APK version code")
 check("compileSdk 35" in app_gradle and "targetSdk 35" in app_gradle and "minSdk 26" in app_gradle,
       "Android API levels are explicitly pinned")
 check('B-Link Nova' in (ROOT / "android/app/src/main/res/values/strings.xml").read_text() and
@@ -140,8 +140,8 @@ check("ECONOMY" in quality_profile and "BALANCED" in quality_profile and "SMOOTH
       "selectEncoder(width, height)" in capture and "widthAlignment" in capture and "heightAlignment" in capture and
       "areSizeAndRateSupported(alignedWidth, alignedHeight" in capture,
       "Capture presets preserve aspect ratio and negotiate codec-aligned device-supported resolution and frame rate")
-check("qualityProfile.dimensions" in capture and "MediaFormat.KEY_FRAME_RATE, fps" in capture and
-      "bitrateCeiling" in capture,
+check("qualityProfile.dimensions" in capture and "MediaFormat.KEY_FRAME_RATE, selection.fps" in capture and
+      "qualityProfile.bitrateCeiling" in capture,
       "Sender applies selected capture resolution, frame rate and adaptive bitrate ceiling")
 check("sendH264AccessUnitPackets" in sender_native and "sessionGeneration" in sender_native,
       "Large video access units release the session lock per UDP fragment and abort across reconnect generations")
@@ -217,7 +217,7 @@ check("GLOBAL_ACTION_HOME" in remote_control and "GLOBAL_ACTION_RECENTS" in remo
 
 
 check('android.permission.RECORD_AUDIO' in manifest and
-      'REQUEST_AUDIO_PERMISSION' in main_activity and 'AudioPlaybackCaptureConfiguration.Builder(projection)' in audio_capture,
+      'ActivityResultContracts.RequestPermission()' in main_activity and 'audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)' in main_activity and 'AudioPlaybackCaptureConfiguration.Builder(projection)' in audio_capture,
       "Android playback capture requires an explicit runtime RECORD_AUDIO grant and active MediaProjection consent")
 check('AudioAttributes.USAGE_MEDIA' in audio_capture and 'AudioAttributes.USAGE_GAME' in audio_capture and
       'AudioAttributes.USAGE_UNKNOWN' in audio_capture and 'Build.VERSION_CODES.Q' in audio_capture,
@@ -352,7 +352,7 @@ check("recording_muxer_stub_compile.sh" in build_script,
 pairing_qr = (ROOT / "android/app/src/main/java/org/blink/app/PairingQrCodec.kt").read_text()
 transport_kt = (ROOT / "android/app/src/main/java/org/blink/app/capture/NativeVideoTransport.kt").read_text()
 check("com.journeyapps:zxing-android-embedded:4.3.0" in app_gradle and
-      "IntentIntegrator.REQUEST_CODE" in main_activity and "PairingQrCodec.decode(contents)" in main_activity and
+      "registerForActivityResult(ScanContract())" in main_activity and "ScanOptions.QR_CODE" in main_activity and "PairingQrCodec.decode(contents)" in main_activity and
       ".scheme(\"blink\")" in pairing_qr and ".authority(\"pair\")" in pairing_qr and
       "queryParameterNames == requiredParameters" in pairing_qr and "MAX_FUTURE_MS" in pairing_qr,
       "QR scanner accepts only versioned, bounded-lifetime B-Link pairing payloads")

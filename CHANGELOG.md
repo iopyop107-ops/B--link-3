@@ -1,3 +1,22 @@
+# B-Link Nova 0.9.1-dev — Android lifecycle and desktop validation hardening
+
+- Added Android RTL support and a shared system-bar inset helper for sender and receiver screens.
+- Added the Android 13+ notification permission flow and an Arabic foreground notification with app-open and stop actions.
+- Restored active capture state and last status when the sender Activity returns; quality choices persist immediately.
+- Hardened rapid stop/start handling by retaining a queued restart while the previous encoder drains.
+- Added display-change handling that recreates the AVC encoder and resizes the existing VirtualDisplay on orientation/size changes.
+- Added a bounded-lifecycle partial WakeLock for active screen capture and release on teardown.
+- Registered a MediaProjection stop callback so system-initiated capture termination shuts down B-Link cleanly.
+- Migrated the sender Activity and QR scanning to AndroidX Activity Result APIs; retained guarded pre-Android-13 receiver-registration compatibility and pre-Android-11 display-metrics fallback.
+- Replaced the Android receiver's fixed UDP listener port with a scan across 47000–47100 and advertise the selected port in QR/mDNS.
+- Fixed duplicated dp conversion in sender and receiver layout-margin helper calls; raised muted text contrast and minimum label size.
+- Added static Android lifecycle regression checks to the APK CI and changed desktop Arabic layout tests to require the real reshaper/bidi libraries rather than mocks.
+- Bumped Android versionCode to 19 and versionName to 0.9.1-stability-fixes-dev.
+
+### Validation boundary
+
+Local Python syntax and existing desktop protocol/viewer/media tests are run for this patch. The actual Arabic integration test requires pip packages and is run by CI; package installation is unavailable in this offline workspace. Android Gradle/APK compilation and physical two-phone tests still require GitHub Actions and real devices. No successful Android build or physical-device result is claimed until those runs complete.
+
 # B-Link Nova 0.9.0-dev — Product identity and UX refresh
 
 - Introduced the B-Link Nova product name and shared app mark across Android and desktop.

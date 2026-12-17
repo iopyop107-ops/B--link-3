@@ -1,0 +1,167 @@
+name: B-Link Setup Assistant
+
+on:
+  push:
+    branches: [main, master, develop]
+    paths:
+      - 'setup_assistant/**'
+      - 'tests/setup_assistant/**'
+      - 'desktop/**'
+      - 'core/**'
+      - 'tools/**'
+      - 'tests/desktop/**'
+      - 'tests/e2e/live_video_pipe_test.py'
+      - '.github/workflows/setup-assistant.yml'
+  pull_request:
+    paths:
+      - 'setup_assistant/**'
+      - 'tests/setup_assistant/**'
+      - 'desktop/**'
+      - 'core/**'
+      - 'tools/**'
+      - 'tests/desktop/**'
+      - 'tests/e2e/live_video_pipe_test.py'
+      - '.github/workflows/setup-assistant.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: setup-assistant-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Build and test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Prepare Linux Tk and Python build support
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk python3-venv tk-dev
+
+      - name: Set up Python
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Verify the GUI runtime is present
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            python3 -c "import tkinter; print('Tk', tkinter.TkVersion)"
+            python3 -m venv .setup-build-venv
+            echo "SETUP_PYTHON=$PWD/.setup-build-venv/bin/python" >> "$GITHUB_ENV"
+          else
+            python -c "import tkinter; print('Tk', tkinter.TkVersion)"
+            python -m venv .setup-build-venv
+            echo "SETUP_PYTHON=$PWD/.setup-build-venv/bin/python" >> "$GITHUB_ENV"
+          fi
+        if: runner.os != 'Windows'
+
+      - name: Verify the GUI runtime and create build environment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -c "import tkinter; print('Tk', tkinter.TkVersion)"
+          python -m venv .setup-build-venv
+          "SETUP_PYTHON=$PWD/.setup-build-venv/Scripts/python.exe" >> $env:GITHUB_ENV
+
+      - name: Install pinned packaging and Arabic text dependencies
+        shell: bash
+        if: runner.os != 'Windows'
+        run: |
+          "$SETUP_PYTHON" -m pip install --only-binary=:all: --disable-pip-version-check -r setup_assistant/build-requirements.txt
+
+      - name: Install pinned packaging and Arabic text dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:SETUP_PYTHON -m pip install --only-binary=:all: --disable-pip-version-check -r setup_assistant/build-requirements.txt
+
+      - name: Run Setup Assistant unit and safety tests
+        shell: bash
+        if: runner.os != 'Windows'
+        run: "$SETUP_PYTHON -m unittest discover -s tests/setup_assistant -v"
+
+      - name: Run Setup Assistant unit and safety tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:SETUP_PYTHON -m unittest discover -s tests/setup_assistant -v
+
+      - name: Check syntax and system detection
+        shell: bash
+        if: runner.os != 'Windows'
+        run: |
+          "$SETUP_PYTHON" -m compileall -q setup_assistant
+          "$SETUP_PYTHON" -m setup_assistant --self-check > setup-self-check.json
+          "$SETUP_PYTHON" -c "import json; d=json.load(open('setup-self-check.json')); assert d['system']['supported']; print(d['system'])"
+
+      - name: Check syntax and system detection (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:SETUP_PYTHON -m compileall -q setup_assistant
+          & $env:SETUP_PYTHON -m setup_assistant --self-check | Out-File -Encoding utf8 setup-self-check.json
+          & $env:SETUP_PYTHON -c "import json; d=json.load(open('setup-self-check.json', encoding='utf-8-sig')); assert d['system']['supported']; print(d['system'])"
+
+      - name: Build portable Setup Assistant
+        shell: bash
+        if: runner.os != 'Windows'
+        run: "$SETUP_PYTHON -m PyInstaller --noconfirm --clean setup_assistant/assistant.spec"
+
+      - name: Build portable Setup Assistant (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: "& $env:SETUP_PYTHON -m PyInstaller --noconfirm --clean setup_assistant/assistant.spec"
+
+      - name: Validate package and create checksum
+        shell: bash
+        if: runner.os != 'Windows'
+        run: "$SETUP_PYTHON setup_assistant/package_artifact.py"
+
+      - name: Validate package and create checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: "& $env:SETUP_PYTHON setup_assistant/package_artifact.py"
+
+      - name: Smoke-test packaged executable
+        shell: bash
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            "dist/B-Link Setup Assistant.app/Contents/MacOS/B-Link Setup Assistant" --version
+          else
+            "dist/B-Link Setup Assistant" --version
+          fi
+
+      - name: Smoke-test packaged executable (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '& "dist/B-Link Setup Assistant.exe" --version'
+
+      - name: Upload portable package and SHA256
+        uses: actions/upload-artifact@v7
+        with:
+          name: B-Link-Setup-Assistant-${{ matrix.platform }}
+          path: dist/packages/*
+          if-no-files-found: error
+          retention-days: 14

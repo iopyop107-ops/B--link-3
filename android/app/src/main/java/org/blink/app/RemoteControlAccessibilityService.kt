@@ -316,8 +316,16 @@ class RemoteControlAccessibilityService : AccessibilityService() {
 
     private fun updateDisplayMetrics() {
         val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
+        val manager = getSystemService(WINDOW_SERVICE) as WindowManager
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val bounds = manager.maximumWindowMetrics.bounds
+            metrics.widthPixels = bounds.width()
+            metrics.heightPixels = bounds.height()
+            metrics.densityDpi = resources.displayMetrics.densityDpi
+        } else {
+            @Suppress("DEPRECATION")
+            manager.defaultDisplay.getRealMetrics(metrics)
+        }
         cachedWidth = metrics.widthPixels.coerceAtLeast(1)
         cachedHeight = metrics.heightPixels.coerceAtLeast(1)
     }
