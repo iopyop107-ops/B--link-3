@@ -90,6 +90,10 @@ Linux CMake compilation and an encrypted live H.264 loopback were tested in this
 
 The desktop preview includes an embedded full-screen phone viewer with mouse-to-touch mapping, scroll gestures, authenticated keyboard/system-navigation messages, and a latest-frame display queue. Keyboard text/key injection is limited by Android's IME model: the user must select the optional B-Link IME, and a focused text editor is required; arbitrary raw keyboard control in games/all apps is not available to an ordinary Android app. The desktop preview remains video-only (no Android AAC playback, desktop microphone/system-audio capture or desktop MP4 recording). File transfer is still desktop-to-desktop only, not to/from Android. Native Wayland capture is not implemented (Linux X11 is supported).
 
+## B-Link Setup Assistant
+
+`setup_assistant/` contains an independent Arabic/English wizard for checking and preparing B-Link Desktop on Windows 10/11 x64, Ubuntu/Debian Linux and macOS. Review [the user guide](docs/SETUP_ASSISTANT.md) for installing from platform-specific GitHub Actions artifacts, supported package sources, Android pairing and the validation boundaries. The [Setup Assistant workflow](.github/workflows/setup-assistant.yml) builds portable artifacts and checks them on each hosted OS; it does not publish a release or claim a physical-device install test.
+
 ## 0.6.x QR pairing, LAN discovery and smart reconnect
 
 - Receiver QR payloads are versioned and expire after ten minutes. They contain a private IPv4 endpoint, UDP port and temporary pairing code; malformed, duplicate, expired or non-private endpoints are rejected. The code is not persisted in preferences.

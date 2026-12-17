@@ -32,3 +32,6 @@ __pycache__/
 # Desktop native build and Python environment
 /desktop/build/
 /desktop/venv/
+
+# Setup Assistant build artifacts
+/dist/
