@@ -16,18 +16,16 @@ WORK=$(mktemp -d "blink-libsodium-android.XXXXXX")
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT HUP INT TERM
 
-ARCHIVE="$WORK/libsodium-stable.tar.gz"
+LIBSODIUM_VERSION=1.0.22
+ARCHIVE_NAME="libsodium-$LIBSODIUM_VERSION-stable.tar.gz"
+BASE_URL="https://download.libsodium.org/libsodium/releases"
+ARCHIVE="$WORK/$ARCHIVE_NAME"
 SIGNATURE="$ARCHIVE.minisig"
-echo "Downloading the official libsodium stable source distribution and signature..."
-curl -fL --retry 3 --retry-delay 2 \
-  https://download.libsodium.org/libsodium/releases/libsodium-stable.tar.gz \
-  -o "$ARCHIVE"
-curl -fL --retry 3 --retry-delay 2 \
-  https://download.libsodium.org/libsodium/releases/libsodium-stable.tar.gz.minisig \
-  -o "$SIGNATURE"
-minisign -Vm "$ARCHIVE" \
-  -P 'RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3' \
-  -x "$SIGNATURE"
+MINISIGN_PUBLIC_KEY='U0ydTozIP3s57PgrY/1q9ZDA1h28+6Yg2Omth5KCXI18cSA/YcLZe3ks'
+echo "Downloading libsodium $LIBSODIUM_VERSION source distribution and signature..."
+curl -fL --retry 3 --retry-delay 2 "$BASE_URL/$ARCHIVE_NAME" -o "$ARCHIVE"
+curl -fL --retry 3 --retry-delay 2 "$BASE_URL/$ARCHIVE_NAME.minisig" -o "$SIGNATURE"
+minisign -Vm "$ARCHIVE" -x "$SIGNATURE" -P "$MINISIGN_PUBLIC_KEY"
 
 tar -xzf "$ARCHIVE" -C "$WORK"
 SOURCE=$(find "$WORK" -mindepth 1 -maxdepth 1 -type d -name 'libsodium-*' | head -n 1)

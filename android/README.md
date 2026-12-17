@@ -37,7 +37,7 @@ no Android SDK, NDK, Gradle installation, emulator, or physical Android device.
    ./android/scripts/build-libsodium-aar.sh
    ```
 
-   The script downloads the official libsodium stable source distribution,
+   The script downloads the official libsodium 1.0.22 stable source distribution,
    verifies the source archive with the upstream Minisign public key, invokes
    its `dist-build/android-aar.sh` workflow, and copies the full shared
    `libsodium-*.aar` package into `android/app/libs/`. Gradle consumes that AAR
