@@ -45,17 +45,17 @@ class MainActivity : Activity() {
         }
         receiverHost = EditText(this).apply {
             hint = "Receiver IP address (blank = local file)"
-            singleLine = true
+            setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
         receiverPort = EditText(this).apply {
             hint = "Receiver UDP port"
-            singleLine = true
+            setSingleLine(true)
             inputType = InputType.TYPE_CLASS_NUMBER
         }
         pairingCode = EditText(this).apply {
             hint = "20-character pairing code"
-            singleLine = true
+            setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             filters = arrayOf(InputFilter.LengthFilter(24))
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
