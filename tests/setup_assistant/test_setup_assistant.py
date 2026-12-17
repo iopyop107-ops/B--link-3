@@ -75,7 +75,7 @@ class PlatformTests(unittest.TestCase):
     def test_linux_plan_only_includes_missing_packages(self) -> None:
         system = SystemInfo("linux", "Ubuntu", "24.04", "x86_64", "ubuntu", "apt-get", True)
         with mock.patch("setup_assistant.platforms.shutil.which", return_value="/usr/bin/apt-get"), \
-             mock.patch("setup_assistant.platforms.os.geteuid", return_value=0):
+             mock.patch("setup_assistant.platforms.os.geteuid", return_value=0, create=True):
             commands = package_plan(system, ["ffmpeg"])
         self.assertEqual(commands[0], ("apt-get", "update"))
         self.assertEqual(commands[1][-1], "ffmpeg")
@@ -95,7 +95,7 @@ class PlatformTests(unittest.TestCase):
         system = SystemInfo("linux", "Debian", "12", "x86_64", "debian", "apt-get", True)
         with mock.patch("setup_assistant.platforms.shutil.which",
                         side_effect=lambda name: "/usr/bin/apt-get" if name == "apt-get" else None), \
-             mock.patch("setup_assistant.platforms.os.geteuid", return_value=1000):
+             mock.patch("setup_assistant.platforms.os.geteuid", return_value=1000, create=True):
             with self.assertRaisesRegex(CommandError, "administrator approval"):
                 package_plan(system, ["cmake"])
 
