@@ -21,7 +21,7 @@ ARCHIVE_NAME="libsodium-$LIBSODIUM_VERSION-stable.tar.gz"
 BASE_URL="https://download.libsodium.org/libsodium/releases"
 ARCHIVE="$WORK/$ARCHIVE_NAME"
 SIGNATURE="$ARCHIVE.minisig"
-MINISIGN_PUBLIC_KEY='U0ydTozIP3s57PgrY/1q9ZDA1h28+6Yg2Omth5KCXI18cSA/YcLZe3ks'
+MINISIGN_PUBLIC_KEY='RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3'
 echo "Downloading libsodium $LIBSODIUM_VERSION source distribution and signature..."
 curl -fL --retry 3 --retry-delay 2 "$BASE_URL/$ARCHIVE_NAME" -o "$ARCHIVE"
 curl -fL --retry 3 --retry-delay 2 "$BASE_URL/$ARCHIVE_NAME.minisig" -o "$SIGNATURE"

@@ -45,8 +45,12 @@ check("FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION" in capture and
 check("find_package(sodium REQUIRED CONFIG)" in cmake and
       "sodium::sodium" in cmake,
       "Native Android target links the Prefab libsodium module")
-check("minisign -Vm" in aar_script and "libsodium-stable.tar.gz.minisig" in aar_script,
-      "libsodium source archive signature is verified before native compilation")
+check("minisign -Vm" in aar_script and
+      "libsodium-" in aar_script and
+      "stable.tar.gz" in aar_script and
+      ".minisig" in aar_script and
+      "MINISIGN_PUBLIC_KEY" in aar_script,
+      "Pinned libsodium source archive is verified before native compilation")
 check(":app:assembleDebug" in workflow and "B-Link-debug-apk" in workflow,
       "GitHub Actions assembles and uploads the debug APK")
 check("tests/jni/jni_suite.py" in build_script and
