@@ -37,6 +37,7 @@ permissions:
 
 jobs:
   linux:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -70,6 +71,7 @@ jobs:
         run: python3 -m py_compile desktop/app.py
 
   macos:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -97,6 +99,7 @@ jobs:
         run: python3 -m py_compile desktop/app.py
 
   windows:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -124,6 +127,140 @@ jobs:
           python tests/desktop/arabic_layout_test.py
       - name: Python UI syntax check
         run: python -m py_compile desktop/app.py
+
+  windows-package:
+    if: github.event_name == 'workflow_dispatch'
+    name: Package Windows x64 desktop app
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install vcpkg
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "vcpkg"
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git $root
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not clone vcpkg."
+          }
+          & (Join-Path $root "bootstrap-vcpkg.bat") -disableMetrics
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not bootstrap vcpkg."
+          }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+
+      - name: Install libsodium
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_ROOT/vcpkg.exe" install libsodium:x64-windows
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcpkg failed to install libsodium."
+          }
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: choco install ffmpeg --yes --no-progress
+
+      - name: Build native transport
+        shell: pwsh
+        run: |
+          cmake -S desktop -B desktop/build `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_MANIFEST_MODE=OFF `
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build desktop/build --config Release --parallel 2
+          if (-not (Test-Path desktop/build/Release/blink.exe)) {
+            throw "Native blink.exe was not produced."
+          }
+
+      - name: Install Python app dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r desktop/requirements.txt pyinstaller==6.14.2
+
+      - name: Run desktop contract tests
+        run: |
+          python tests/desktop/desktop_media_command_test.py
+          python tests/desktop/remote_input_protocol_test.py
+          python tests/desktop/remote_input_pipe_test.py
+          python tests/desktop/remote_input_controller_test.py
+          python tests/desktop/viewer_session_test.py
+          python tests/desktop/brand_ui_test.py
+          python tests/desktop/arabic_layout_test.py
+          python -m py_compile desktop/app.py
+
+      - name: Package desktop app and its runtime tools
+        shell: pwsh
+        run: |
+          $ffmpegPath = (Get-Command ffmpeg.exe).Source
+          $ffmpegDir = Split-Path $ffmpegPath
+          $sodiumDll = Join-Path $env:VCPKG_ROOT "installed/x64-windows/bin/libsodium.dll"
+          if (-not (Test-Path $sodiumDll)) {
+            throw "Could not find the libsodium runtime DLL produced by vcpkg."
+          }
+
+          New-Item -ItemType Directory -Force desktop/package/bin | Out-Null
+          Copy-Item desktop/build/Release/blink.exe desktop/package/bin/
+          Copy-Item $sodiumDll desktop/package/bin/
+          Copy-Item $ffmpegPath desktop/package/bin/ffmpeg.exe
+          Get-ChildItem $ffmpegDir -Filter "*.dll" | Copy-Item -Destination desktop/package/bin/
+
+          python -m PyInstaller `
+            --noconfirm `
+            --clean `
+            --windowed `
+            --name B-Link-Nova `
+            --icon desktop/assets/b-link-nova.ico `
+            --add-data "desktop/assets;assets" `
+            --add-binary "desktop/package/bin;bin" `
+            --collect-all zeroconf `
+            --collect-all qrcode `
+            --collect-all PIL `
+            --collect-all arabic_reshaper `
+            --collect-all bidi `
+            desktop/app.py
+
+          $required = @(
+            "dist/B-Link-Nova/B-Link-Nova.exe",
+            "dist/B-Link-Nova/_internal/bin/blink.exe",
+            "dist/B-Link-Nova/_internal/bin/libsodium.dll",
+            "dist/B-Link-Nova/_internal/bin/ffmpeg.exe",
+            "dist/B-Link-Nova/_internal/assets/b-link-nova-mark.png",
+            "dist/B-Link-Nova/_internal/assets/b-link-nova.ico"
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) {
+              throw "Packaged app is missing required file: $path"
+            }
+          }
+
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Compress-Archive -Path "dist/B-Link-Nova/*" `
+            -DestinationPath "artifacts/B-Link-Nova-Windows-x64.zip" -Force
+
+          $app = Resolve-Path "dist/B-Link-Nova/B-Link-Nova.exe"
+          $process = Start-Process -FilePath $app -PassThru
+          Start-Sleep -Seconds 8
+          if ($process.HasExited) {
+            throw "The packaged desktop app exited during its startup smoke test."
+          }
+          Stop-Process -Id $process.Id
+
+      - name: Upload Windows desktop app artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: B-Link-Nova-Windows-x64
+          path: artifacts/B-Link-Nova-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Set up Python for desktop packaging
         if: github.event_name == 'workflow_dispatch'
