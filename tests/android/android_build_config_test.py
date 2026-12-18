@@ -50,7 +50,7 @@ check(bool(agp and agp.group(1) == "8.6.1"), "AGP is pinned to 8.6.1")
 check(bool(kgp and kgp.group(1) == "2.1.20"), "Kotlin Gradle Plugin 2.1.20 supports the selected AGP/Gradle line")
 check(bool(gradle and gradle.group(1) == "8.7"), "Gradle 8.7 matches the AGP 8.6 minimum")
 check(bool(ndk and ndk.group(1) == "27.2.12479018" and ndk.group(1) in workflow), "Android NDK version is consistent between Gradle and CI")
-check("versionCode 18" in app_gradle and "versionName '0.9.0-brand-refresh-dev'" in app_gradle,
+check("versionCode 19" in app_gradle and "versionName '0.9.1-ui-dev'" in app_gradle,
       "Android package version is bumped to 0.9.0-dev without reusing an APK version code")
 check("compileSdk 35" in app_gradle and "targetSdk 35" in app_gradle and "minSdk 26" in app_gradle,
       "Android API levels are explicitly pinned")
@@ -112,7 +112,7 @@ check("cancelOnReject = false" in video_sink and "task.cancel()" in video_sink,
 check("AtomicLong(0L)" in video_sink and "fun snapshot(): VideoTransportSnapshot" in video_sink and
       "lastSuccessfulSendElapsedMs" in video_sink,
       "Transport exports atomic send/drop/error telemetry for adaptive control")
-check("decoded FPS" in decoder and "droppedFrames" in decoder and
+check("إطار/ث" in decoder and "droppedFrames" in decoder and
       "droppedFrames.incrementAndGet()" in decoder,
       "Receiver reports decoder FPS and counts backpressure/keyframe-recovery drops")
 video_stream = (ROOT / "core/transport/video_stream.hpp").read_text()
@@ -151,8 +151,9 @@ check("STUDIO" in audio_profile and "256_000" in audio_profile,
       "AAC profile supports up to 256 kbps without changing its 48 kHz capture clock")
 check("3840" in quality_profile and "ULTRA" in quality_profile,
       "Video quality presets include a negotiated 4K/30 target with fallback tiers")
-check("maxQueuedFrames = 2" in decoder and "MediaFormat.KEY_LOW_LATENCY" in decoder,
-      "Receiver uses a two-frame low-latency decode queue")
+check("maxQueuedFrames = 3" in decoder and "MediaFormat.KEY_LOW_LATENCY" in decoder and
+      "INPUT_WAIT_US" in decoder and "OUTPUT_WAIT_US" in decoder,
+      "Receiver uses a three-frame low-latency decode queue with bounded input/output waits")
 check("enum class RemoteTouchProtocol" not in remote_touch_protocol and "fun encode(event: TouchEvent)" in remote_touch_protocol and "fun decode(bytes: ByteArray)" in remote_touch_protocol and
       "MAX_POINTERS = 5" in remote_touch_protocol and "SequenceGate" in remote_touch_protocol and
       "normalized" in remote_touch_protocol,
@@ -321,10 +322,18 @@ check('val createdTrack = builder.build()' in audio_decoder and 'track = created
 check('AudioFrameFreshnessGate' in audio_decoder and 'MAX_AUDIO_LATENESS_US = 80_000L' in audio_decoder and
       'newestPtsUs - ptsUs <= maxLatenessUs' in audio_freshness,
       "Audio playback discards stale queued frames instead of playing far behind live video")
-check('makeCollapsible(audioCard, initiallyExpanded = false)' in main_activity and
-      'makeCollapsible(remoteCard, initiallyExpanded = false)' in main_activity and
+check('"الفيديو", "الصوت", "التحكم", "الاتصال"' in main_activity and
+      'makeCollapsible(connectCard, initiallyExpanded = false)' in main_activity and
       'last_receiver_host' in main_activity and 'last_receiver_port' in main_activity,
-      "Sender hides optional advanced panels by default and remembers non-secret receiver address fields")
+      "Sender groups settings into four tabs, keeps manual connection collapsed and remembers non-secret receiver address fields")
+check('android:supportsRtl="true"' in manifest and 'POST_NOTIFICATIONS' in manifest and
+      'UiKit.applyInsets' in main_activity and 'installInsets' in receiver_activity,
+      "Manifest enables RTL and notifications; both screens handle edge-to-edge system-bar insets")
+check('WAKE_LOCK' in manifest and 'PARTIAL_WAKE_LOCK' in capture and 'wakeLock?.takeIf { it.isHeld }?.release()' in capture,
+      "Capture holds a bounded partial wake lock and always releases it on teardown")
+check('@Volatile var isActive' in capture and 'CaptureService.isActive' in main_activity and
+      'setContentIntent(openIntent)' in capture,
+      "Capture service exposes session state so a re-opened UI shows the running session; notification opens the app")
 
 
 recording_sink = (ROOT / "android/app/src/main/java/org/blink/app/capture/RecordingMuxerSink.kt").read_text()
@@ -376,6 +385,36 @@ check("'B', 'L', 'R', '1'" in receiver_native and "'B', 'L', 'A', '1'" in sender
 check("longArrayOf(0L, 750L, 1_500L, 3_000L, 6_000L, 10_000L)" in video_sink and
       "awaitConnected(55" in capture,
       "Initial encrypted pairing uses bounded exponential retry without blocking the UI thread")
+
+check('fun fitVideoSurface' in receiver_activity and 'fun setViewerMode' in receiver_activity and
+      'SENSOR_LANDSCAPE' in receiver_activity and 'configChanges="orientation|screenSize' in manifest and
+      'setViewerMode(true)' in receiver_activity and 'setViewerMode(false)' in receiver_activity,
+      "Receiver shows the whole phone screen in an aspect-fit immersive viewer that survives rotation")
+check('KEY_REPEAT_PREVIOUS_FRAME_AFTER' in capture and 'KEY_OPERATING_RATE' in capture and
+      'KEY_MAX_B_FRAMES' in capture,
+      "Sender encoder is configured with real-time hints and keeps static screens fresh")
+
+check('override fun onConfigurationChanged' in capture and 'fun rotateEncoder' in capture and
+      capture.count('codec !== encoder') == 3 and 'display.resize(' in capture and
+      'if (recordingEnabled)' in capture,
+      "Sender adapts to screen rotation by rebuilding the encoder (stale callbacks ignored, MP4 recording excluded)")
+check('PORT_ATTEMPTS' in receiver_activity and 'port = candidate' in receiver_activity and
+      'DEFAULT_PORT + offset' in receiver_activity and 'port = this@ReceiverActivity.port' in receiver_activity,
+      "Receiver falls back to the next free UDP port and advertises the one actually bound")
+check('renderReceiverState' in receiver_activity and 'receiverPulse?.cancel()' in receiver_activity,
+      "Receiver shows a colour-coded live connection state")
+
+check('data class DecoderStats' in decoder and 'onStats(DecoderStats(' in decoder and
+      'statsBytes.addAndGet' in receiver_activity and 'fun updateStatsOverlay' in receiver_activity,
+      "Viewer can show live FPS, bitrate, decode time and drops")
+check('PixelCopy.request' in receiver_activity and 'Pictures/B-Link' in receiver_activity and
+      'getExternalFilesDir(Environment.DIRECTORY_PICTURES)' in receiver_activity,
+      "Viewer saves screenshots without needing storage permission")
+tile = (Path(__file__).resolve().parents[2] / 'android/app/src/main/java/org/blink/app/QuickSendTileService.kt').read_text(encoding='utf-8')
+check('BIND_QUICK_SETTINGS_TILE' in manifest and 'QuickSendTileService' in manifest and
+      'ACTION_QUICK_SEND' in tile and 'handleLaunchIntent' in main_activity and
+      'launchMode="singleTop"' in manifest,
+      "Quick Settings tile opens the QR scanner (tile service is permission-protected)")
 
 failed = sum(not ok for ok, _ in checks)
 print(f"ANDROID_BUILD_CONFIG: {len(checks) - failed}/{len(checks)} passed")

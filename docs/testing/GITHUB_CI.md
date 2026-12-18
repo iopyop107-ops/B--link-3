@@ -74,3 +74,10 @@ and validates build pins, required MediaProjection manifest declarations, the
 libsodium Prefab link, signed-source verification, and APK artifact workflow.
 This is a configuration audit only; it does not compile Kotlin/C++ for Android
 or produce an APK.
+
+
+## فحوص الواجهة في Android CI (0.9.1)
+
+- مهمة `static-checks` تعمل قبل البناء: `android_build_config_test.py` و`ui_quality_test.py`.
+- عند فشل Gradle يُكتب ملخص الأخطاء في Summary للتشغيل.
+- `lintDebug` يعمل بشكل استعلامي ويُرفع تقريره كـ artifact باسم `B-Link-lint-report`.

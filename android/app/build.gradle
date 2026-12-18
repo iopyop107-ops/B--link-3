@@ -16,8 +16,8 @@ android {
         externalNativeBuild {
             cmake { cppFlags '-std=c++17' }
         }
-        versionCode 18
-        versionName '0.9.0-brand-refresh-dev'
+        versionCode 19
+        versionName '0.9.1-ui-dev'
     }
 
     buildFeatures { prefab true }

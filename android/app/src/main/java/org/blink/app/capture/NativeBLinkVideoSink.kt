@@ -101,16 +101,16 @@ internal class NativeBLinkVideoSink(
                 }
             }
             if (handle == 0L && !closed) {
-                connectionError.set(lastError ?: IllegalStateException("Secure pairing was cancelled"))
+                connectionError.set(lastError ?: IllegalStateException("أُلغي الاقتران الآمن"))
             }
             connected.countDown()
         }
     }
 
     fun awaitConnected(timeout: Long, unit: TimeUnit) {
-        check(connected.await(timeout, unit)) { "Timed out while pairing with the B-Link receiver" }
-        connectionError.get()?.let { throw IllegalStateException("Could not establish encrypted B-Link session", it) }
-        check(handle != 0L) { "Encrypted B-Link session is unavailable" }
+        check(connected.await(timeout, unit)) { "انتهت مهلة الاقتران بالمستقبل. تأكد أن الجهازين على الشبكة نفسها وأن الرمز لم تنتهِ صلاحيته." }
+        connectionError.get()?.let { throw IllegalStateException("تعذر إنشاء جلسة مشفّرة مع المستقبل", it) }
+        check(handle != 0L) { "الجلسة المشفّرة غير متاحة" }
     }
 
     /** Non-blocking read from the native authenticated-control queue. */

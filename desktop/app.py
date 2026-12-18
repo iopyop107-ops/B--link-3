@@ -71,6 +71,54 @@ SUCCESS = "#32c995"
 DANGER = "#df6477"
 
 
+_ENCODER_CACHE: dict[tuple[str, str], list[str] | None] = {}
+
+
+def hardware_h264_candidates(system: str) -> list[tuple[str, list[str]]]:
+    """Low-latency option sets for each platform's hardware H.264 encoders (best first)."""
+    if system == "Windows":
+        return [
+            ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "cbr", "-bf", "0"]),
+            ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-look_ahead", "0", "-bf", "0"]),
+            ("h264_amf", ["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-bf", "0"]),
+        ]
+    if system == "Darwin":
+        return [("h264_videotoolbox", ["-c:v", "h264_videotoolbox", "-realtime", "1", "-allow_sw", "0"])]
+    return [
+        ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "cbr", "-bf", "0"]),
+        ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-look_ahead", "0", "-bf", "0"]),
+    ]
+
+
+def pick_hardware_h264(ffmpeg: str, system: str) -> list[str] | None:
+    """Return encoder options for the first hardware encoder that really encodes, else None.
+
+    Listing an encoder in `ffmpeg -encoders` is not enough (no GPU, missing driver), so every
+    candidate must encode a few synthetic frames before it is used. Result is cached per process.
+    """
+    key = (ffmpeg or "", system)
+    if key in _ENCODER_CACHE:
+        return _ENCODER_CACHE[key]
+    chosen: list[str] | None = None
+    try:
+        listing = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=8).stdout
+    except Exception:
+        listing = ""
+    for name, options in hardware_h264_candidates(system):
+        if name not in listing:
+            continue
+        probe = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
+                 "-frames:v", "5", "-pix_fmt", "yuv420p", *options, "-f", "null", "-"]
+        try:
+            if subprocess.run(probe, capture_output=True, timeout=12).returncode == 0:
+                chosen = options
+                break
+        except Exception:
+            continue
+    _ENCODER_CACHE[key] = chosen
+    return chosen
+
+
 def private_ipv4() -> str | None:
     """Return the source IPv4 address selected for the local LAN route."""
     candidates: list[str] = []
@@ -1231,6 +1279,19 @@ class BLinkDesktop:
                     pass
             capture = ["-thread_queue_size", "4", "-f", "x11grab", "-framerate", str(fps), "-video_size", capture_size,
                        "-i", source or (os.environ.get("DISPLAY", ":0.0") + "+0,0")]
+        # BLINK_ENCODER=auto|hardware tries a GPU encoder (validated with a test encode first);
+        # the default "software" keeps the proven libx264 path. Any failure falls back to libx264.
+        mode = os.environ.get("BLINK_ENCODER", "software").strip().lower()
+        hardware = pick_hardware_h264(ffmpeg, system) if mode in ("auto", "hardware") else None
+        if hardware:
+            self.events.put(("log", "المرمّز العتادي مفعّل: " + hardware[1]))
+            encoder_args = ["-vsync", "0", *hardware, "-pix_fmt", "yuv420p", "-b:v", str(target_bitrate),
+                            "-maxrate", str(max_rate), "-bufsize", str(buffer_size), "-g", str(max(1, fps)),
+                            "-flush_packets", "1", "-avioflags", "direct", "-f", "h264", "pipe:1"]
+        else:
+            if mode == "hardware":
+                self.events.put(("log", "لم يتوفر مرمّز عتادي صالح؛ سيُستخدم libx264."))
+            encoder_args = None
         x264 = ["-an", "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
                 "-vsync", "0", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
                 "-pix_fmt", "yuv420p", "-threads", "0", "-b:v", str(target_bitrate),
@@ -1238,6 +1299,9 @@ class BLinkDesktop:
                 "-bf", "0", "-refs", "1", "-x264-params",
                 f"aud=1:repeat-headers=1:keyint={fps}:min-keyint={fps}:scenecut=0:bframes=0:rc-lookahead=0:sync-lookahead=0:sliced-threads=1",
                 "-flush_packets", "1", "-avioflags", "direct", "-f", "h264", "pipe:1"]
+        if encoder_args is not None:
+            # Same scaling filter as the software path; only the codec options differ.
+            return common + capture + ["-an", "-vf", x264[2]] + encoder_args
         return common + capture + x264
 
     def start_video_sender(self):

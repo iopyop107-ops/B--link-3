@@ -8,9 +8,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -24,7 +27,10 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import android.animation.ObjectAnimator
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.ProgressBar
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -44,6 +50,25 @@ import java.util.LinkedHashMap
 /** B-Link Nova home screen: guided sender setup, capture quality and explicit remote-control consent. */
 class MainActivity : Activity() {
     private lateinit var status: TextView
+    private lateinit var statusDetails: TextView
+    private lateinit var stopButton: Button
+    private lateinit var homeView: View
+    private lateinit var settingsView: View
+    private var onSettings = false
+    private var settingsTab = 0
+    private var selectSettingsTab: (Int) -> Unit = {}
+    private lateinit var homeRoot: LinearLayout
+    private lateinit var statusCardView: LinearLayout
+    private lateinit var statusDot: View
+    private lateinit var statusChip: TextView
+    private lateinit var statusProgress: ProgressBar
+    private lateinit var summaryVideo: TextView
+    private lateinit var summaryAudio: TextView
+    private lateinit var summaryControl: TextView
+    private lateinit var controlServiceStatus: TextView
+    private lateinit var controlKeyboardStatus: TextView
+    private var pulseAnimator: ObjectAnimator? = null
+    private var uiState = UiState.IDLE
     private lateinit var projectionManager: MediaProjectionManager
     private lateinit var receiverHost: EditText
     private lateinit var receiverPort: EditText
@@ -77,7 +102,7 @@ class MainActivity : Activity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != CaptureService.ACTION_STATUS) return
             val message = intent.getStringExtra(CaptureService.EXTRA_STATUS) ?: return
-            status.text = message
+            showServiceStatus(message)
             val enabled = prefs.getBoolean(KEY_SOUND, true)
             when {
                 message.contains("Secure connection established", true) ||
@@ -99,6 +124,13 @@ class MainActivity : Activity() {
             registerReceiver(captureStatusReceiver, filter)
         }
         statusReceiverRegistered = true
+        // Re-opened or rotated while a session runs: show the real state, not "ready".
+        if (CaptureService.isActive) {
+            stopButton.visibility = View.VISIBLE
+            CaptureService.lastStatus?.let { showServiceStatus(it) } ?: renderState(UiState.LIVE)
+        } else {
+            renderState(uiState)
+        }
     }
 
     override fun onStop() {
@@ -107,10 +139,13 @@ class MainActivity : Activity() {
             statusReceiverRegistered = false
         }
         stopDiscovery()
+        pulseAnimator?.cancel()
+        pulseAnimator = null
         super.onStop()
     }
 
     override fun onDestroy() {
+        pulseAnimator?.cancel()
         sounds.close()
         super.onDestroy()
     }
@@ -120,10 +155,42 @@ class MainActivity : Activity() {
         projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         window.statusBarColor = Color.rgb(11, 18, 32)
         window.navigationBarColor = Color.rgb(11, 18, 32)
-        buildHomeScreen()
+        // Both screens are built once so every control keeps its value while the user navigates.
+        settingsView = buildSettingsScreen()
+        homeView = buildHomeScreen()
+        showHome()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            !prefs.getBoolean(KEY_ASKED_NOTIFICATIONS, false)) {
+            // Without this, Android 13+ hides the "stop sharing" notification during a session.
+            prefs.edit().putBoolean(KEY_ASKED_NOTIFICATIONS, true).apply()
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATION_PERMISSION)
+        }
+        handleLaunchIntent(intent)
     }
 
-    private fun buildHomeScreen() {
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    /** The Quick Settings tile asks for the QR scanner directly. */
+    private fun handleLaunchIntent(launch: Intent?) {
+        if (launch?.action != ACTION_QUICK_SEND) return
+        launch.action = null // do not repeat after a rotation
+        showHome()
+        startQrScan()
+    }
+
+    private enum class UiState(val label: String, val color: Int) {
+        IDLE("جاهز", 0xFF8FA3BA.toInt()),
+        CONNECTING("جارٍ الاتصال", 0xFFFFC16B.toInt()),
+        LIVE("البث يعمل", 0xFF3DDC97.toInt()),
+        ERROR("تنبيه", 0xFFFF7A7A.toInt())
+    }
+
+    private fun newScreen(): Pair<ScrollView, LinearLayout> {
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.rgb(11, 18, 32))
             isFillViewport = true
@@ -134,11 +201,44 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(20), dp(20), dp(28))
         }
         scroll.addView(root)
+        UiKit.applyInsets(root, scroll, dp(20), dp(20), dp(20), dp(28))
+        return scroll to root
+    }
+
+    private fun showHome() {
+        onSettings = false
+        setContentView(homeView)
+        refreshSummary()
+        UiKit.enterChildren(homeRoot)
+    }
+
+    private fun showSettings(tab: Int = settingsTab) {
+        onSettings = true
+        setContentView(settingsView)
+        selectSettingsTab(tab)
+        refreshControlStatus()
+    }
+
+    @Deprecated("Back navigation for API 26 compatibility")
+    override fun onBackPressed() {
+        if (onSettings) showHome() else super.onBackPressed()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // The user may have just returned from Android's accessibility / keyboard settings.
+        refreshControlStatus()
+        refreshSummary()
+    }
+
+    /** Home: only what most people need. Everything else lives in Settings. */
+    private fun buildHomeScreen(): View {
+        val (scroll, root) = newScreen()
+        homeRoot = root
 
         val brandRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
         val mark = ImageView(this).apply {
             setImageResource(R.drawable.b_link_nova_logo)
@@ -149,95 +249,168 @@ class MainActivity : Activity() {
         val brandText = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), 0, 0, 0)
+            setPaddingRelative(dp(12), 0, 0, 0)
         }
         brandText.addView(text("B-LINK NOVA", 21f, Color.WHITE, true))
-        brandText.addView(text("اتصال ذكي بين الهاتف والحاسوب", 11f, MUTED))
+        brandText.addView(text("شاشة هاتفك على أي جهاز", 13f, MUTED))
         brandRow.addView(mark)
         brandRow.addView(brandText)
         brandRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        brandRow.addView(actionButton("دليل الاستخدام", Color.rgb(37, 53, 75)) {
+        brandRow.addView(actionButton("مساعدة", Color.rgb(37, 53, 75)) {
             showQuickGuide()
         }.apply {
-            textSize = 12f
-            minHeight = dp(42)
+            textSize = 14f
+            minHeight = dp(48)
             contentDescription = "فتح دليل استخدام B-Link Nova"
+            startIcon(R.drawable.ic_help)
         })
         root.addView(brandRow)
-        root.addView(text("اعرض شاشتك أو تحكم بجهازك عبر اتصال محلي مشفّر، دون حساب أو خادم وسيط.", 13f, MUTED).apply {
-            setPadding(0, dp(10), 0, dp(16))
+        root.addView(text("اعرض شاشة هاتفك على جهاز آخر عبر الواي فاي. الاتصال مشفّر ولا يحتاج إنترنت أو حساباً.", 14f, MUTED).apply {
+            setPadding(0, dp(12), 0, dp(16))
         })
 
-        val statusCard = card()
-        statusCard.addView(text("حالة الاتصال", 11f, ACCENT, true))
-        status = text("جاهز. اختر طريقة الاستخدام للبدء.", 14f, Color.WHITE)
-        status.setPadding(0, dp(8), 0, 0)
-        statusCard.addView(status)
-        root.addView(statusCard, matchWrap())
-
-        // Put the two primary tasks above configuration so first-time users do not
-        // need to scroll through advanced settings to start using B-Link Nova.
-        val primaryActions = LinearLayout(this).apply {
+        // Live status: coloured dot + label, progress bar while connecting, details line while streaming.
+        statusCardView = card()
+        val stateRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        primaryActions.addView(actionButton("إرسال شاشة هذا الهاتف", ACCENT) { requestCapture() },
-            LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginEnd = dp(6) })
-        primaryActions.addView(actionButton("استقبال شاشة على هذا الهاتف", Color.rgb(37, 53, 75)) {
+        statusDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(UiState.IDLE.color)
+            }
+        }
+        stateRow.addView(statusDot, LinearLayout.LayoutParams(dp(10), dp(10)))
+        statusChip = text(UiState.IDLE.label, 13f, UiState.IDLE.color, true).apply {
+            setPaddingRelative(dp(8), 0, 0, 0)
+        }
+        stateRow.addView(statusChip)
+        statusCardView.addView(stateRow)
+        status = text("جاهز. اختر ما تريد فعله.", 16f, Color.WHITE)
+        status.setPadding(0, dp(8), 0, 0)
+        statusCardView.addView(status)
+        statusProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(WARNING)
+            visibility = View.GONE
+        }
+        statusCardView.addView(statusProgress, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(4)).apply { topMargin = dp(10) })
+        statusDetails = text("", 12f, MUTED).apply {
+            setPadding(0, dp(6), 0, 0)
+            visibility = View.GONE
+        }
+        statusCardView.addView(statusDetails)
+        root.addView(statusCardView, matchWrap())
+        renderState(UiState.IDLE)
+
+        root.addView(bigAction(R.drawable.ic_screen_send, "إرسال شاشة هذا الهاتف", "امسح الرمز الظاهر على الجهاز المستقبل",
+            Color.rgb(10, 98, 120), Color.rgb(14, 124, 144)) { startQrScan() }, matchWrap(14))
+        root.addView(bigAction(R.drawable.ic_screen_receive, "استقبال شاشة على هذا الهاتف", "سيظهر رمز ليمسحه الجهاز المرسل",
+            Color.rgb(43, 63, 94), Color.rgb(58, 85, 128)) {
             startActivity(Intent(this@MainActivity, ReceiverActivity::class.java))
-        }, LinearLayout.LayoutParams(0, dp(54), 1f).apply { marginStart = dp(6) })
-        root.addView(primaryActions, matchWrap(dp(12)))
-        root.addView(actionButton("إيقاف البث الحالي", Color.rgb(94, 43, 54)) {
+        }, matchWrap(10))
+
+        // Hidden until a session is starting or running, so it never competes with the main actions.
+        stopButton = actionButton("إيقاف البث الحالي", Color.rgb(94, 43, 54)) {
             startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
-            status.text = "تم إرسال طلب إيقاف البث والتسجيل."
-        }, matchWrap(dp(8)))
+            setStatus("تم إرسال طلب إيقاف البث والتسجيل.", UiState.IDLE)
+            stopButton.visibility = View.GONE
+        }.apply { visibility = View.GONE }
+        root.addView(stopButton, matchWrap(10))
 
-        val quickConnectCard = card()
-        quickConnectCard.addView(text("الاتصال السريع", 13f, Color.WHITE, true))
-        quickConnectCard.addView(text("امسح رمز QR المعروض على الهاتف المستقبل. سيملأ B-Link عنوان الجهاز والمنفذ والرمز المؤقت، ثم يطلب إذن مشاركة الشاشة من Android.", 12f, MUTED).apply {
-            setPadding(0, dp(6), 0, dp(8))
+        val summaryCard = card()
+        summaryCard.addView(text("إعداداتك الحالية · اضغط أي خيار لتعديله", 13f, MUTED, true))
+        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        summaryVideo = summaryChip(0, R.drawable.ic_video)
+        summaryAudio = summaryChip(1, R.drawable.ic_audio)
+        summaryControl = summaryChip(2, R.drawable.ic_control)
+        listOf(summaryVideo, summaryAudio, summaryControl).forEach {
+            chips.addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(3); marginEnd = dp(3)
+            })
+        }
+        summaryCard.addView(chips, matchWrap(10))
+        root.addView(summaryCard, matchWrap(14))
+
+        val stepsCard = card()
+        stepsCard.addView(text("كيف أبدأ؟", 15f, Color.WHITE, true))
+        stepsCard.addView(stepRow("١", "على الجهاز المستقبل: افتح B-Link Nova واضغط «استقبال»."))
+        stepsCard.addView(stepRow("٢", "على هذا الهاتف: اضغط «إرسال» وامسح الرمز."))
+        stepsCard.addView(stepRow("٣", "وافق على مشاركة الشاشة عندما يسألك Android."))
+        stepsCard.addView(text("يجب أن يكون الجهازان على شبكة واي فاي واحدة.", 13f, WARNING).apply {
+            setPadding(0, dp(6), 0, 0)
         })
-        quickConnectCard.addView(actionButton("مسح QR والاقتران الآن", ACCENT) { startQrScan() }, matchWrap())
-        root.addView(quickConnectCard, matchWrap(dp(12)))
+        root.addView(stepsCard, matchWrap(14))
 
-        val discoveryCard = card()
-        discoveryCard.addView(text("الأجهزة المتاحة على الشبكة", 13f, Color.WHITE, true))
-        discoveryStatus = text("لم يبدأ البحث بعد.", 12f, MUTED).apply { setPadding(0, dp(5), 0, dp(7)) }
-        discoveryCard.addView(discoveryStatus)
-        val searchDevicesButton = actionButton("البحث عن أجهزة B-Link Nova", Color.rgb(37, 53, 75)) { startDiscovery() }
-        discoveryButton = searchDevicesButton
-        discoveryCard.addView(searchDevicesButton, matchWrap())
-        discoveredDevices = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        discoveryCard.addView(discoveredDevices, matchWrap(dp(6)))
-        discoveryCard.addView(text("الاكتشاف لا يرسل رمز الاقتران؛ امسح QR من الجهاز المطلوب لإثبات امتلاك رمز الاتصال المؤقت.", 11f, MUTED))
-        root.addView(discoveryCard, matchWrap(dp(12)))
+        root.addView(actionButton("الإعدادات", Color.rgb(37, 53, 75)) { showSettings() }.apply {
+            startIcon(R.drawable.ic_sliders)
+            contentDescription = "فتح الإعدادات: الفيديو والصوت والتحكم عن بُعد وطرق الاتصال"
+        }, matchWrap(14))
+        return scroll
+    }
 
-        val connectCard = card()
-        connectCard.addView(text("الاتصال اليدوي · عند تعذر مسح QR", 13f, Color.WHITE, true))
-        connectCard.addView(text("الاتصال اليدوي متاح كخيار احتياطي. للاستخدام المعتاد امسح QR أعلاه.", 13f, MUTED).apply {
-            setPadding(0, dp(7), 0, dp(10))
+    /** Settings: four tabs so each screen is short and focused. */
+    private fun buildSettingsScreen(): View {
+        val (scroll, root) = newScreen()
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(actionButton("رجوع", Color.rgb(37, 53, 75)) { showHome() }.apply {
+            startIcon(R.drawable.ic_back)
+            textSize = 14f
+            minHeight = dp(48)
+            contentDescription = "الرجوع إلى الشاشة الرئيسية"
         })
-        receiverHost = input("عنوان IP للهاتف المستقبل · مثال 192.168.1.20", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply {
-            textDirection = View.TEXT_DIRECTION_LTR
-            setText(prefs.getString(KEY_RECEIVER_HOST, ""))
-        }
-        receiverPort = input("منفذ UDP · الافتراضي 47000", InputType.TYPE_CLASS_NUMBER).apply {
-            textDirection = View.TEXT_DIRECTION_LTR
-            setText(prefs.getString(KEY_RECEIVER_PORT, ""))
-        }
-        pairingCode = input("رمز الاقتران المكوّن من 20 خانة", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD).apply {
-            filters = arrayOf(InputFilter.LengthFilter(24))
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        }
-        connectCard.addView(receiverHost, matchWrap(dp(8)))
-        connectCard.addView(receiverPort, matchWrap(dp(8)))
-        connectCard.addView(pairingCode, matchWrap(dp(8)))
-        makeCollapsible(connectCard, initiallyExpanded = false)
-        root.addView(connectCard, matchWrap(dp(14)))
+        header.addView(text("الإعدادات", 22f, Color.WHITE, true).apply { setPaddingRelative(dp(14), 0, 0, 0) })
+        root.addView(header)
 
+        val tabTitles = listOf("الفيديو", "الصوت", "التحكم", "الاتصال")
+        val tabIcons = listOf(R.drawable.ic_video, R.drawable.ic_audio, R.drawable.ic_control, R.drawable.ic_qr)
+        val sections = tabTitles.map { LinearLayout(this).apply { orientation = LinearLayout.VERTICAL } }
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = rounded(CARD, 16)
+        }
+        val tabViews = tabTitles.mapIndexed { index, title ->
+            TextView(this).apply {
+                text = title
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                textAlignment = View.TEXT_ALIGNMENT_CENTER
+                setPadding(dp(4), dp(9), dp(4), dp(9))
+                setCompoundDrawablesRelativeWithIntrinsicBounds(null, icon(tabIcons[index], MUTED), null, null)
+                compoundDrawablePadding = dp(2)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "قسم $title"
+                setOnClickListener { selectSettingsTab(index) }
+                UiKit.pressable(this)
+            }
+        }
+        tabViews.forEach { tabRow.addView(it, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)) }
+        root.addView(tabRow, matchWrap(14))
+        sections.forEach { root.addView(it, matchWrap(14)) }
+        selectSettingsTab = { index ->
+            settingsTab = index
+            tabViews.forEachIndexed { i, tab ->
+                tab.background = rounded(if (i == index) SEND_COLOR else Color.TRANSPARENT, 12)
+                tab.setTextColor(if (i == index) Color.WHITE else MUTED)
+                tab.compoundDrawablesRelative[1]?.setTint(if (i == index) Color.WHITE else MUTED)
+            }
+            sections.forEachIndexed { i, section -> section.visibility = if (i == index) View.VISIBLE else View.GONE }
+            UiKit.fadeIn(sections[index])
+        }
+
+        // ---- Tab 1: video ----
         val qualityCard = card()
-        qualityCard.addView(text("جودة الصورة والفيديو", 13f, Color.WHITE, true))
-        qualityCard.addView(text("اختر إعداداً مناسباً. يحافظ B-Link على أبعاد الشاشة ويعدّل معدل البت حسب ضغط الشبكة.", 13f, MUTED).apply {
+        qualityCard.addView(cardTitle("جودة الفيديو"))
+        qualityCard.addView(text("الجودة الأعلى تحتاج واي فاي أقوى. إذا تقطّع البث اختر «توفير».", 14f, MUTED).apply {
             setPadding(0, dp(7), 0, dp(8))
         })
         qualitySpinner = Spinner(this).apply {
@@ -245,67 +418,106 @@ class MainActivity : Activity() {
                 VideoQualityProfile.values().map { it.title })
             val saved = VideoQualityProfile.fromName(prefs.getString(KEY_QUALITY, VideoQualityProfile.BALANCED.name))
             setSelection(VideoQualityProfile.values().indexOf(saved))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val profile = VideoQualityProfile.values().getOrNull(position) ?: return
+                    prefs.edit().putString(KEY_QUALITY, profile.name).apply()
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
         }
         qualityCard.addView(qualitySpinner, matchWrap())
-        soundSwitch = Switch(this).apply {
-            text = "أصوات تنبيه الاتصال والانقطاع"
-            setTextColor(Color.WHITE)
-            isChecked = prefs.getBoolean(KEY_SOUND, true)
-            setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(KEY_SOUND, checked).apply() }
-        }
-        qualityCard.addView(soundSwitch, matchWrap(dp(8)))
+        sections[0].addView(qualityCard, matchWrap())
+
+        val recordCard = card()
+        recordCard.addView(cardTitle("التسجيل"))
         recordSwitch = Switch(this).apply {
-            text = "تسجيل البث محلياً بصيغة MP4"
+            text = "حفظ نسخة من البث كفيديو MP4"
+            textSize = 15f
             setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean(KEY_RECORD, false)
             setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(KEY_RECORD, checked).apply() }
         }
-        qualityCard.addView(recordSwitch, matchWrap(dp(8)))
-        qualityCard.addView(text("يمكن التسجيل أثناء البث دون إعادة ترميز الفيديو. تُحفظ الملفات داخل مجلد Movies الخاص بالتطبيق.", 11f, MUTED))
-        root.addView(qualityCard, matchWrap(dp(14)))
+        recordCard.addView(recordSwitch, matchWrap(10))
+        recordCard.addView(text("تُحفظ الملفات داخل مجلد Movies الخاص بالتطبيق.", 12f, MUTED).apply {
+            setPadding(0, dp(4), 0, 0)
+        })
+        recordCard.addView(actionButton("تسجيل الشاشة على هذا الهاتف فقط", Color.rgb(37, 53, 75)) {
+            startLocalRecording()
+        }.apply { textSize = 14f }, matchWrap(12))
+        recordCard.addView(text("بدون إرسال إلى أي جهاز. فعّل خيار حفظ نسخة MP4 أولاً.", 12f, MUTED).apply {
+            setPadding(0, dp(4), 0, 0)
+        })
+        sections[0].addView(recordCard, matchWrap(14))
 
+        // ---- Tab 2: audio ----
         val audioCard = card()
-        audioCard.addView(text("الصوت وجودته", 13f, Color.WHITE, true))
-        audioCard.addView(text("ينقل B-Link صوت الوسائط والألعاب المسموح بالتقاطها من Android إلى الهاتف المستقبل باستخدام AAC-LC ستيريو 48 kHz. بعض التطبيقات المحمية أو التي تمنع الالتقاط لن ترسل صوتها.", 13f, MUTED).apply {
+        audioCard.addView(cardTitle("نقل صوت الهاتف"))
+        audioCard.addView(text("يرسل صوت الألعاب والفيديو من هاتفك إلى الجهاز الآخر. بعض التطبيقات المحمية لا تسمح بنقل صوتها.", 14f, MUTED).apply {
             setPadding(0, dp(7), 0, dp(8))
         })
         systemAudioSwitch = Switch(this).apply {
-            text = "نقل صوت الهاتف إلى الجهاز المستقبل"
+            text = "إرسال صوت الهاتف"
+            textSize = 15f
             setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean(KEY_AUDIO_STREAM, false)
-            setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(KEY_AUDIO_STREAM, checked).apply() }
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(KEY_AUDIO_STREAM, checked).apply()
+                refreshSummary()
+            }
         }
         audioCard.addView(systemAudioSwitch, matchWrap())
-        audioCard.addView(text("جودة الصوت", 12f, ACCENT, true).apply { setPadding(0, dp(8), 0, dp(4)) })
+        audioCard.addView(text("جودة الصوت", 13f, ACCENT, true).apply { setPadding(0, dp(12), 0, dp(4)) })
         audioQualitySpinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
                 AudioStreamProfile.values().map { it.title })
             val saved = AudioStreamProfile.fromName(prefs.getString(KEY_AUDIO_PROFILE, AudioStreamProfile.BALANCED.name))
             setSelection(AudioStreamProfile.values().indexOf(saved))
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val profile = AudioStreamProfile.values().getOrNull(position) ?: return
+                    prefs.edit().putString(KEY_AUDIO_PROFILE, profile.name).apply()
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
         }
         audioCard.addView(audioQualitySpinner, matchWrap())
         audioEnhancementSwitch = Switch(this).apply {
-            text = "تحسين وضوح الصوت تلقائياً وحماية الذروة"
+            text = "تحسين وضوح الصوت تلقائياً"
+            textSize = 15f
             setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean(KEY_AUDIO_ENHANCEMENT, true)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean(KEY_AUDIO_ENHANCEMENT, checked).apply()
             }
         }
-        audioCard.addView(audioEnhancementSwitch, matchWrap(dp(8)))
-        audioCard.addView(text("يرفع مستوى المقاطع الهادئة تدريجياً، ويضغط الذروات العالية لتقليل التشويه. قد يختلف الصوت حسب التطبيق الذي يسمح Android بالتقاطه.", 12f, MUTED).apply {
+        audioCard.addView(audioEnhancementSwitch, matchWrap(14))
+        audioCard.addView(text("يرفع الأصوات الهادئة ويخفف الأصوات العالية جداً.", 12f, MUTED).apply {
             setPadding(0, dp(5), 0, 0)
         })
-        makeCollapsible(audioCard, initiallyExpanded = false)
-        root.addView(audioCard, matchWrap(dp(14)))
+        sections[1].addView(audioCard, matchWrap())
 
+        val alertsCard = card()
+        alertsCard.addView(cardTitle("تنبيهات التطبيق"))
+        soundSwitch = Switch(this).apply {
+            text = "أصوات تنبيه الاتصال والانقطاع"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            isChecked = prefs.getBoolean(KEY_SOUND, true)
+            setOnCheckedChangeListener { _, checked -> prefs.edit().putBoolean(KEY_SOUND, checked).apply() }
+        }
+        alertsCard.addView(soundSwitch, matchWrap(10))
+        sections[1].addView(alertsCard, matchWrap(14))
+
+        // ---- Tab 3: remote control ----
         val remoteCard = card()
-        remoteCard.addView(text("التحكم عن بُعد", 13f, Color.WHITE, true))
-        remoteCard.addView(text("اسمح للحاسوب المقترن بالنقر والسحب وإرسال المفاتيح إلى هذا الهاتف أثناء جلسة بث آمنة. يتطلب ذلك تفعيل خدمة إمكانية الوصول يدوياً من إعدادات Android.", 13f, MUTED).apply {
+        remoteCard.addView(cardTitle("التحكم بهذا الهاتف من الحاسوب"))
+        remoteCard.addView(text("يسمح للحاسوب الذي ربطته بالنقر والسحب والكتابة على هذا الهاتف أثناء البث.", 14f, MUTED).apply {
             setPadding(0, dp(7), 0, dp(6))
         })
         remoteControlSwitch = Switch(this).apply {
             text = "السماح بالتحكم بهذا الهاتف"
+            textSize = 15f
             setTextColor(Color.WHITE)
             isChecked = prefs.getBoolean(KEY_REMOTE, false)
             setOnCheckedChangeListener { _, checked ->
@@ -318,41 +530,188 @@ class MainActivity : Activity() {
                     showRemoteControlConsent()
                 } else {
                     prefs.edit().putBoolean(KEY_REMOTE, false).apply()
+                    refreshSummary()
                 }
             }
         }
-        remoteCard.addView(remoteControlSwitch, matchWrap(dp(4)))
-        remoteCard.addView(text("التحكم متوقف افتراضياً. فعّله فقط لجهاز وشخص تثق بهما.", 12f, WARNING).apply {
-            setPadding(0, dp(5), 0, 0)
+        remoteCard.addView(remoteControlSwitch, matchWrap(4))
+        remoteCard.addView(text("متوقف افتراضياً. فعّله فقط لجهاز وشخص تثق بهما.", 13f, WARNING).apply {
+            setPadding(0, dp(6), 0, 0)
         })
-        remoteCard.addView(text("دعم لوحة المفاتيح: فعّل لوحة B-Link Nova من إعدادات لوحات المفاتيح ثم اخترها. لا تجمع اللوحة أي نص؛ تستقبل فقط المفاتيح التي ترسلها من الحاسوب أثناء جلسة مقترنة.", 12f, MUTED).apply {
-            setPadding(0, dp(7), 0, dp(4))
-        })
-        remoteCard.addView(actionButton("إعداد لوحة مفاتيح B-Link Nova", Color.rgb(42, 91, 145)) {
+        sections[2].addView(remoteCard, matchWrap())
+
+        val accessibilityCard = card()
+        accessibilityCard.addView(cardTitle("١. خدمة إمكانية الوصول"))
+        controlServiceStatus = text("", 14f, MUTED, true).apply { setPadding(0, dp(8), 0, dp(4)) }
+        accessibilityCard.addView(controlServiceStatus)
+        accessibilityCard.addView(text("مطلوبة للنقر والسحب. في الصفحة التي ستُفتح فعّل «B-Link Nova».", 13f, MUTED))
+        accessibilityCard.addView(actionButton("فتح إعدادات إمكانية الوصول", Color.rgb(42, 91, 145)) {
+            runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }.apply { textSize = 14f }, matchWrap(10))
+        sections[2].addView(accessibilityCard, matchWrap(14))
+
+        val keyboardCard = card()
+        keyboardCard.addView(cardTitle("٢. الكتابة من الحاسوب (اختياري)"))
+        controlKeyboardStatus = text("", 14f, MUTED, true).apply { setPadding(0, dp(8), 0, dp(4)) }
+        keyboardCard.addView(controlKeyboardStatus)
+        keyboardCard.addView(text("فعّل لوحة مفاتيح B-Link Nova ثم اخترها. اللوحة لا تحفظ أي نص.", 13f, MUTED))
+        keyboardCard.addView(actionButton("إعداد لوحة مفاتيح B-Link Nova", Color.rgb(42, 91, 145)) {
             runCatching { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
-        }, matchWrap(dp(5)))
-        remoteCard.addView(actionButton("اختيار لوحة المفاتيح", Color.rgb(35, 72, 110)) {
+        }.apply { textSize = 14f }, matchWrap(10))
+        keyboardCard.addView(actionButton("اختيار لوحة المفاتيح", Color.rgb(35, 72, 110)) {
             val manager = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
             runCatching { manager.showInputMethodPicker() }
-        }, matchWrap(dp(5)))
-        makeCollapsible(remoteCard, initiallyExpanded = false)
-        root.addView(remoteCard, matchWrap(dp(14)))
+        }.apply { textSize = 14f }, matchWrap(8))
+        sections[2].addView(keyboardCard, matchWrap(14))
 
-        root.addView(text("ملاحظة: يجب أن يكون الهاتفان على شبكة Wi-Fi أو نقطة اتصال واحدة. لا يحتاج B-Link Nova إلى بيانات الهاتف أو الإنترنت.", 12f, MUTED).apply {
-            setPadding(dp(2), dp(16), dp(2), 0)
+        // ---- Tab 4: connection methods ----
+        sections[3].addView(text("الطريقة المعتادة هي مسح الرمز من الشاشة الرئيسية. استخدم هذه الخيارات عند الحاجة فقط.", 14f, MUTED).apply {
+            setPadding(dp(2), 0, 0, dp(4))
         })
-        setContentView(scroll)
+        val discoveryCard = card()
+        discoveryCard.addView(cardTitle("البحث عن أجهزة قريبة"))
+        discoveryStatus = text("لم يبدأ البحث بعد.", 13f, MUTED).apply { setPadding(0, dp(5), 0, dp(7)) }
+        discoveryCard.addView(discoveryStatus)
+        val searchDevicesButton = actionButton("البحث عن أجهزة B-Link Nova", Color.rgb(37, 53, 75)) { startDiscovery() }
+        discoveryButton = searchDevicesButton
+        discoveryCard.addView(searchDevicesButton, matchWrap())
+        discoveredDevices = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        discoveryCard.addView(discoveredDevices, matchWrap(6))
+        discoveryCard.addView(text("بعد اختيار الجهاز ستحتاج إلى مسح الرمز الظاهر عليه لإتمام الربط بأمان.", 12f, MUTED).apply {
+            setPadding(0, dp(8), 0, 0)
+        })
+        sections[3].addView(discoveryCard, matchWrap(10))
+
+        val connectCard = card()
+        connectCard.addView(cardTitle("إدخال بيانات الاتصال يدوياً"))
+        connectCard.addView(text("استخدمه فقط إذا تعذّر مسح الرمز.", 13f, MUTED).apply {
+            setPadding(0, dp(7), 0, dp(10))
+        })
+        receiverHost = input("عنوان IP للجهاز المستقبل · مثال 192.168.1.20", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply {
+            textDirection = View.TEXT_DIRECTION_LTR
+            setText(prefs.getString(KEY_RECEIVER_HOST, ""))
+        }
+        receiverPort = input("المنفذ · الافتراضي 47000", InputType.TYPE_CLASS_NUMBER).apply {
+            textDirection = View.TEXT_DIRECTION_LTR
+            setText(prefs.getString(KEY_RECEIVER_PORT, ""))
+        }
+        pairingCode = input("رمز الربط المكوّن من 20 خانة", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD).apply {
+            filters = arrayOf(InputFilter.LengthFilter(24))
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        connectCard.addView(receiverHost, matchWrap(8))
+        connectCard.addView(receiverPort, matchWrap(8))
+        connectCard.addView(pairingCode, matchWrap(8))
+        connectCard.addView(actionButton("بدء الإرسال", SEND_COLOR) {
+            showHome()
+            requestCapture()
+        }, matchWrap(12))
+        makeCollapsible(connectCard, initiallyExpanded = false)
+        sections[3].addView(connectCard, matchWrap(10))
+
+        selectSettingsTab(0)
+        return scroll
+    }
+
+    /** Local MP4 recording without any network peer: clears the peer fields, then reuses the normal capture path. */
+    private fun startLocalRecording() {
+        showHome()
+        if (!recordSwitch.isChecked) {
+            setStatus("فعّل أولاً خيار «حفظ نسخة من البث كفيديو MP4» من الإعدادات.", UiState.ERROR)
+            return
+        }
+        receiverHost.setText("")
+        receiverPort.setText("")
+        pairingCode.setText("")
+        requestCapture()
+    }
+
+    private fun refreshSummary() {
+        if (!::summaryVideo.isInitialized || !::qualitySpinner.isInitialized) return
+        summaryVideo.text = selectedProfile().title.substringBefore(" ·")
+        tintChip(summaryVideo, Color.WHITE)
+        val audioOn = systemAudioSwitch.isChecked
+        summaryAudio.text = if (audioOn) "الصوت: يعمل" else "الصوت: متوقف"
+        tintChip(summaryAudio, if (audioOn) UiState.LIVE.color else Color.WHITE)
+        val controlOn = prefs.getBoolean(KEY_REMOTE, false)
+        summaryControl.text = if (controlOn) "التحكم: مفعّل" else "التحكم: متوقف"
+        tintChip(summaryControl, if (controlOn) UiState.LIVE.color else Color.WHITE)
+    }
+
+    private fun refreshControlStatus() {
+        if (!::controlServiceStatus.isInitialized) return
+        val serviceOn = RemoteControlAccessibilityService.isAvailable()
+        val keyboardOn = runCatching {
+            Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_INPUT_METHODS).orEmpty().contains(packageName)
+        }.getOrDefault(false)
+        showIndicator(controlServiceStatus, "الخدمة", serviceOn)
+        showIndicator(controlKeyboardStatus, "لوحة المفاتيح", keyboardOn)
+    }
+
+    private fun showIndicator(view: TextView, label: String, on: Boolean) {
+        view.text = (if (on) "✓ " else "✗ ") + label + ": " + if (on) "مفعّلة" else "غير مفعّلة"
+        view.setTextColor(if (on) UiState.LIVE.color else WARNING)
+    }
+
+    /** Sets the status message; the state (colour/animation) is inferred from the wording unless forced. */
+    private fun setStatus(message: String, forced: UiState? = null) {
+        status.text = message
+        statusDetails.visibility = View.GONE
+        renderState(forced ?: classify(message))
+    }
+
+    private fun classify(message: String): UiState = when {
+        message.contains("توقفت") || message.contains("طلب إيقاف") -> UiState.IDLE
+        listOf("فشل", "تعذر", "لم تتم", "غير صح", "غير صالح", "لم تُدخل", "لم تمنح", "فعّل", "اسمح", "يحتاج")
+            .any { message.contains(it) } -> UiState.ERROR
+        listOf("جارٍ", "في انتظار", "تم إنشاء", "تم التحقق", "بدأ تجهيز").any { message.contains(it) } -> UiState.CONNECTING
+        else -> uiState
+    }
+
+    private fun renderState(state: UiState) {
+        uiState = state
+        statusChip.text = state.label
+        statusChip.setTextColor(state.color)
+        (statusDot.background as? GradientDrawable)?.setColor(state.color)
+        statusProgress.visibility = if (state == UiState.CONNECTING) View.VISIBLE else View.GONE
+        statusCardView.background = GradientDrawable().apply {
+            setColor(CARD)
+            cornerRadius = dp(20).toFloat()
+            setStroke(dp(1), if (state == UiState.IDLE) Color.argb(28, 255, 255, 255)
+                else Color.argb(130, Color.red(state.color), Color.green(state.color), Color.blue(state.color)))
+        }
+        pulseAnimator?.cancel()
+        statusDot.alpha = 1f
+        pulseAnimator = if (state == UiState.LIVE || state == UiState.CONNECTING) UiKit.pulse(statusDot) else null
+    }
+
+    /** Shows service messages in plain language; encoder statistics go in a small secondary line. */
+    private fun showServiceStatus(message: String) {
+        val technical = message.startsWith("الترميز:") || message.startsWith("بدأ التقاط الشاشة")
+        if (technical) {
+            status.text = "البث يعمل بشكل طبيعي"
+            statusDetails.text = message
+            statusDetails.visibility = View.VISIBLE
+            renderState(UiState.LIVE)
+        } else {
+            setStatus(message)
+        }
+        val ended = message.contains("stopped", true) || message.contains("disconnected", true) ||
+            message.contains("failed", true) || message.contains("انقطع") ||
+            message.contains("فشل") || message.contains("توقفت") || message.contains("تعذر")
+        stopButton.visibility = if (ended) View.GONE else View.VISIBLE
     }
 
     private fun showQuickGuide() {
         AlertDialog.Builder(this)
-            .setTitle("مرحباً بك في B-Link Nova")
+            .setTitle("كيف أستخدم B-Link Nova؟")
             .setMessage(
-                "1) إرسال شاشة الهاتف: اختر الجهاز المستقبل أو امسح رمز QR، ثم وافق على مشاركة الشاشة من Android.\n\n" +
-                "2) استقبال شاشة: افتح وضع الاستقبال على هذا الهاتف، ثم امسح QR من الجهاز المرسل.\n\n" +
-                "3) التحكم من الحاسوب: فعّل التحكم عن بُعد هنا، ثم فعّل خدمة B-Link Nova في إعدادات إمكانية الوصول.\n\n" +
-                "4) الصوت والتسجيل إعدادات اختيارية؛ اتركها مغلقة إن كنت تريد أقل استهلاك للطاقة والبيانات.\n\n" +
-                "ملاحظة: يجب أن يكون الجهازان على الشبكة المحلية نفسها. لا تشارك رمز QR مع جهاز لا تثق به."
+                "لإرسال شاشة هذا الهاتف:\n" +
+                "١. على الجهاز المستقبل افتح B-Link Nova واضغط «استقبال».\n" +
+                "٢. هنا اضغط «إرسال شاشة هذا الهاتف» وامسح الرمز الظاهر.\n" +
+                "٣. وافق على مشاركة الشاشة عندما يسألك Android.\n\n" +
+                "للتحكم من الحاسوب: افتح «الإعدادات» ثم «التحكم بهذا الهاتف من الحاسوب».\n\n" +
+                "يجب أن يكون الجهازان على شبكة واي فاي واحدة. لا تشارك الرمز مع جهاز لا تثق به."
             )
             .setPositiveButton("فهمت", null)
             .setNeutralButton("إعدادات التحكم") { _, _ ->
@@ -364,7 +723,7 @@ class MainActivity : Activity() {
     private fun showRemoteControlConsent() {
         AlertDialog.Builder(this)
             .setTitle("تفعيل التحكم عن بُعد؟")
-            .setMessage("يتطلب Android تفعيل B-Link يدوياً في إعدادات إمكانية الوصول. تنفذ الخدمة إيماءات اللمس وأوامر النظام، ولا تقرأ محتوى الشاشة. الكتابة والمفاتيح القياسية تتطلب اختيار لوحة B-Link Nova الاختيارية، التي لا تجمع النص بل تمرر ما ترسله من الحاسوب فقط. يعمل التحكم أثناء جلسة مقترنة فقط ويمكنك تعطيله من هنا في أي وقت.")
+            .setMessage("سيتمكن الحاسوب الذي ربطته من النقر والسحب على هذا الهاتف أثناء البث فقط. لن يقرأ التطبيق محتوى شاشتك أو نصوصك، ويمكنك إيقاف هذا الخيار في أي وقت.\n\nسيطلب Android منك تفعيل «B-Link Nova» يدوياً في إعدادات إمكانية الوصول.")
             .setNegativeButton("لاحقاً", null)
             .setPositiveButton("موافقة وفتح الإعدادات") { _, _ ->
                 prefs.edit().putBoolean(KEY_REMOTE, true).apply()
@@ -385,11 +744,11 @@ class MainActivity : Activity() {
         val port = if (rawPort.isEmpty() && host.isNotEmpty() && rawCode.isNotEmpty()) DEFAULT_PORT else rawPort.toIntOrNull()
         val code = normalizePairingCode(rawCode)
         if (allBlank && !recordSwitch.isChecked) {
-            status.text = "اختر التسجيل المحلي بصيغة MP4 أو أدخل بيانات الهاتف المستقبل لبدء البث."
+            setStatus("لم تُدخل بيانات اتصال. اضغط «إرسال شاشة» لمسح الرمز، أو املأ الحقول يدوياً من الإعدادات.")
             return
         }
         if (anySet && (!host.isNotEmpty() || port == null || port !in 1..65535 || code == null || !isIpv4Address(host))) {
-            status.text = "تحقق من عنوان IP والمنفذ ورمز الاقتران. اترك الحقول كلها فارغة للتسجيل المحلي."
+            setStatus("بيانات الاتصال غير صحيحة. تحقق من عنوان IP والمنفذ ورمز الربط (20 خانة).")
             return
         }
         prefs.edit().putString(KEY_QUALITY, selectedProfile().name)
@@ -404,15 +763,15 @@ class MainActivity : Activity() {
         }
         if (systemAudioSwitch.isChecked) {
             if (allBlank) {
-                status.text = "نقل الصوت يحتاج اتصالاً بهاتف مستقبل. أدخل IP ورمز الاقتران أولاً."
+                setStatus("إرسال الصوت يحتاج الاتصال بجهاز مستقبل. امسح الرمز أولاً.")
                 return
             }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                status.text = "التقاط صوت التطبيقات يحتاج Android 10 أو أحدث."
+                setStatus("التقاط صوت التطبيقات يحتاج Android 10 أو أحدث.")
                 return
             }
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                status.text = "اسمح بإذن الصوت حتى يتمكن Android من التقاط صوت التطبيقات المسموح به."
+                setStatus("اسمح بإذن الصوت حتى يتمكن التطبيق من نقل صوت الهاتف.")
                 requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO_PERMISSION)
                 return
             }
@@ -421,7 +780,7 @@ class MainActivity : Activity() {
     }
 
     private fun requestProjectionPermission() {
-        status.text = "في انتظار إذن مشاركة الشاشة من Android…"
+        setStatus("في انتظار إذن مشاركة الشاشة من Android…")
         startActivityForResult(projectionManager.createScreenCaptureIntent(), REQUEST_CAPTURE)
     }
 
@@ -430,7 +789,7 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQUEST_AUDIO_PERMISSION) return
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) requestProjectionPermission()
-        else status.text = "لم تمنح إذن الصوت؛ سيبقى بث الفيديو فقط متاحاً. فعّل نقل الصوت ثم اسمح بالإذن لإعادة المحاولة."
+        else setStatus("لم تمنح إذن الصوت، لذلك سيُرسل الفيديو فقط. يمكنك إعادة المحاولة بعد السماح بالإذن.")
     }
 
     @Deprecated("Uses the platform screen-capture result contract for API 26 compatibility")
@@ -440,7 +799,7 @@ class MainActivity : Activity() {
             val scan = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
             val contents = scan?.contents
             if (contents.isNullOrBlank()) {
-                status.text = "تم إلغاء مسح QR. لم يبدأ أي اتصال."
+                setStatus("تم إلغاء مسح QR. لم يبدأ أي اتصال.")
                 return
             }
             val pairing = runCatching { PairingQrCodec.decode(contents) }
@@ -448,16 +807,16 @@ class MainActivity : Activity() {
                 receiverHost.setText(parsed.host)
                 receiverPort.setText(parsed.port.toString())
                 pairingCode.setText(parsed.code)
-                status.text = "تم التحقق من QR. في انتظار موافقتك على مشاركة الشاشة…"
+                setStatus("تم التحقق من QR. في انتظار موافقتك على مشاركة الشاشة…")
                 requestCapture()
             }.onFailure { error ->
-                status.text = "QR غير صالح: ${error.message ?: "تعذر قراءة بيانات الاقتران"}"
+                setStatus("QR غير صالح: ${error.message ?: "تعذر قراءة بيانات الاقتران"}")
             }
             return
         }
         if (requestCode != REQUEST_CAPTURE) return
         if (resultCode != RESULT_OK || data == null) {
-            status.text = "تم رفض إذن مشاركة الشاشة. لم يبدأ التسجيل أو البث."
+            setStatus("لم تتم الموافقة على مشاركة الشاشة، لذلك لم يبدأ البث.")
             return
         }
         val host = receiverHost.text.toString().trim()
@@ -467,7 +826,7 @@ class MainActivity : Activity() {
         val port = if (rawPort.isEmpty() && host.isNotEmpty() && rawCode.isNotEmpty()) DEFAULT_PORT else rawPort.toIntOrNull()
         val code = normalizePairingCode(rawCode)
         if (!allBlank && (host.isEmpty() || port == null || port !in 1..65535 || code == null || !isIpv4Address(host))) {
-            status.text = "تغيّرت إعدادات المستقبل أثناء طلب الإذن. تحقق من بيانات الاتصال وأعد المحاولة."
+            setStatus("تغيّرت إعدادات المستقبل أثناء طلب الإذن. تحقق من بيانات الاتصال وأعد المحاولة.")
             return
         }
         val remoteEnabled = prefs.getBoolean(KEY_REMOTE, false)
@@ -490,9 +849,10 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(service) else startService(service)
         pairingCode.text.clear()
-        status.text = if (allBlank) "بدأ تجهيز تسجيل MP4 محلياً. لا يتم إرسال أي شيء عبر الشبكة."
+        stopButton.visibility = View.VISIBLE
+        setStatus(if (allBlank) "بدأ تجهيز تسجيل MP4 محلياً. لا يتم إرسال أي شيء عبر الشبكة."
         else if (recordSwitch.isChecked) "جارٍ الاتصال بالمستقبل وبدء تسجيل MP4 محلي…"
-        else "جارٍ الاتصال بالمستقبل عبر قناة مشفّرة…"
+        else "جارٍ الاتصال بالمستقبل عبر قناة مشفّرة…")
     }
 
     private fun startQrScan() {
@@ -505,7 +865,7 @@ class MainActivity : Activity() {
                 initiateScan()
             }
         }.onFailure { error ->
-            status.text = "تعذر تشغيل ماسح QR: ${error.message ?: "خطأ في الكاميرا"}"
+            setStatus("تعذر تشغيل ماسح QR: ${error.message ?: "خطأ في الكاميرا"}")
         }
     }
 
@@ -748,17 +1108,17 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         titleRow.addView(text(if (device.name.startsWith("B-Link-PC-", true)) "COMPUTER" else "ANDROID", 9f, ACCENT, true))
         row.addView(titleRow)
-        row.addView(text("${device.host}:${device.port}", 11f, MUTED).apply {
+        row.addView(text("${device.host}:${device.port}", 12f, MUTED).apply {
             textDirection = View.TEXT_DIRECTION_LTR
             setPadding(0, dp(3), 0, dp(2))
         })
         row.addView(actionButton("اختيار الجهاز ثم مسح QR", ACCENT) {
             receiverHost.setText(device.host)
             receiverPort.setText(device.port.toString())
-            status.text = "تم اختيار ${device.name}. امسح QR الظاهر على هذا المستقبل لإثبات رمز الاقتران."
+            setStatus("تم اختيار ${device.name}. امسح QR الظاهر على هذا المستقبل لإثبات رمز الاقتران.")
             startQrScan()
-        }, matchWrap(dp(5)))
-        discoveredDevices.addView(row, matchWrap(dp(7)))
+        }, matchWrap(5))
+        discoveredDevices.addView(row, matchWrap(7))
     }
 
     private fun renderDiscoveredDevices() {
@@ -812,7 +1172,7 @@ class MainActivity : Activity() {
         }
         header.isClickable = true
         header.isFocusable = true
-        header.setPadding(dp(2), dp(4), dp(2), dp(8))
+        header.setPadding(dp(2), dp(6), dp(2), dp(10))
         header.setOnClickListener {
             expanded = !expanded
             render()
@@ -820,10 +1180,96 @@ class MainActivity : Activity() {
         render()
     }
 
+    /** Tinted copy of a vector icon (mutate() so tint changes never leak between uses). */
+    private fun icon(resId: Int, tint: Int = Color.WHITE): Drawable? = getDrawable(resId)?.mutate()?.also { it.setTint(tint) }
+
+    private fun Button.startIcon(resId: Int): Button = apply {
+        setCompoundDrawablesRelativeWithIntrinsicBounds(icon(resId), null, null, null)
+        compoundDrawablePadding = dp(8)
+    }
+
+    private fun tintChip(chip: TextView, color: Int) {
+        chip.setTextColor(color)
+        chip.compoundDrawablesRelative[1]?.setTint(color)
+    }
+
+    private fun cardTitle(value: String): TextView = text(value, 16f, Color.WHITE, true)
+
+    /** Large tappable task card: emoji badge, title, subtitle and a forward chevron on a gradient. */
+    private fun bigAction(iconRes: Int, title: String, subtitle: String, from: Int, to: Int, action: () -> Unit): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = gradientRipple(from, to, 18)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "$title. $subtitle"
+            addView(ImageView(this@MainActivity).apply {
+                setImageDrawable(icon(iconRes))
+                contentDescription = null
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setPadding(dp(13), dp(13), dp(13), dp(13))
+                background = rounded(Color.argb(51, 255, 255, 255), 26)
+            }, LinearLayout.LayoutParams(dp(52), dp(52)))
+            val copy = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPaddingRelative(dp(14), 0, dp(8), 0)
+            }
+            copy.addView(text(title, 18f, Color.WHITE, true))
+            copy.addView(text(subtitle, 13f, Color.argb(225, 255, 255, 255)).apply { setPadding(0, dp(3), 0, 0) })
+            addView(copy, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(ImageView(this@MainActivity).apply {
+                setImageDrawable(icon(R.drawable.ic_chevron_forward, Color.argb(210, 255, 255, 255)))
+                contentDescription = null
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(24), dp(24)))
+            setOnClickListener { action() }
+            UiKit.pressable(this, haptic = true)
+        }
+
+    private fun gradientRipple(from: Int, to: Int, radius: Int): RippleDrawable {
+        val gradient = GradientDrawable(GradientDrawable.Orientation.RIGHT_LEFT, intArrayOf(from, to)).apply {
+            cornerRadius = dp(radius).toFloat()
+        }
+        return RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), gradient, rounded(Color.WHITE, radius))
+    }
+
+    private fun summaryChip(tab: Int, iconRes: Int): TextView = text("", 12f, Color.WHITE, true).apply {
+        setCompoundDrawablesRelativeWithIntrinsicBounds(null, icon(iconRes), null, null)
+        compoundDrawablePadding = dp(6)
+        gravity = Gravity.CENTER
+        textAlignment = View.TEXT_ALIGNMENT_CENTER
+        setPadding(dp(6), dp(10), dp(6), dp(10))
+        background = ripple(Color.rgb(28, 45, 68), 12)
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { showSettings(tab) }
+        UiKit.pressable(this)
+    }
+
+    private fun stepRow(number: String, body: String): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(7), 0, dp(3))
+        addView(text(number, 14f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            textAlignment = View.TEXT_ALIGNMENT_CENTER
+            background = rounded(SEND_COLOR, 14)
+        }, LinearLayout.LayoutParams(dp(28), dp(28)))
+        addView(text(body, 14f, MUTED).apply {
+            setPaddingRelative(dp(12), 0, 0, 0)
+            setLineSpacing(0f, 1.2f)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
+
+    private fun ripple(color: Int, radius: Int): RippleDrawable =
+        RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), rounded(color, radius), rounded(Color.WHITE, radius))
+
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(16), dp(15), dp(16), dp(15))
-        background = rounded(CARD, 18)
+        background = rounded(CARD, 20).apply { setStroke(dp(1), Color.argb(28, 255, 255, 255)) }
     }
 
     private fun input(hintText: String, type: Int): EditText = EditText(this).apply {
@@ -841,6 +1287,7 @@ class MainActivity : Activity() {
         text = value
         textSize = size
         setTextColor(color)
+        textAlignment = View.TEXT_ALIGNMENT_VIEW_START
         if (bold) setTypeface(typeface, Typeface.BOLD)
     }
 
@@ -849,10 +1296,11 @@ class MainActivity : Activity() {
         isAllCaps = false
         textSize = 15f
         setTextColor(Color.WHITE)
-        background = rounded(color, 14)
+        background = ripple(color, 14)
         minHeight = dp(52)
         setPadding(dp(14), dp(9), dp(14), dp(9))
         setOnClickListener { action() }
+        UiKit.pressable(this)
     }
 
     private fun rounded(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
@@ -867,8 +1315,11 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        const val ACTION_QUICK_SEND = "org.blink.app.action.QUICK_SEND"
         private const val REQUEST_CAPTURE = 4107
         private const val REQUEST_AUDIO_PERMISSION = 4108
+        private const val REQUEST_NOTIFICATION_PERMISSION = 4109
+        private const val KEY_ASKED_NOTIFICATIONS = "asked_notification_permission"
         private const val DEFAULT_PORT = 47000
         private const val NSD_SERVICE_TYPE = "_blink._udp."
         private const val PREFS = "blink_settings"
@@ -882,7 +1333,8 @@ class MainActivity : Activity() {
         private const val KEY_RECEIVER_HOST = "last_receiver_host"
         private const val KEY_RECEIVER_PORT = "last_receiver_port"
         private const val CARD = 0xFF142236.toInt()
-        private const val MUTED = 0xFF9FB0C4.toInt()
+        private const val MUTED = 0xFFB4C3D6.toInt()
+        private const val SEND_COLOR = 0xFF0E7C90.toInt()
         private const val ACCENT = 0xFF20BFD8.toInt()
         private const val WARNING = 0xFFFFC16B.toInt()
     }

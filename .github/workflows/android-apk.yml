@@ -6,11 +6,13 @@ on:
     paths:
       - 'android/**'
       - 'core/**'
+      - 'tests/android/**'
       - '.github/workflows/android-apk.yml'
   pull_request:
     paths:
       - 'android/**'
       - 'core/**'
+      - 'tests/android/**'
       - '.github/workflows/android-apk.yml'
   workflow_dispatch:
 
@@ -22,8 +24,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  static-checks:
+    name: Static UI and configuration checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Android configuration and source contracts
+        run: python3 tests/android/android_build_config_test.py
+
+      - name: UI quality (contrast, text size, touch targets, Arabic-only messages)
+        run: python3 tests/android/ui_quality_test.py
+
   assemble-debug:
     name: Assemble Android debug APK
+    needs: static-checks
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -57,7 +74,23 @@ jobs:
           cache-provider: basic
 
       - name: Assemble debug APK
-        run: gradle -p android --no-daemon :app:assembleDebug
+        run: |
+          set -o pipefail
+          gradle -p android --no-daemon :app:assembleDebug 2>&1 | tee build.log
+
+      - name: Show compile errors in the run summary
+        if: failure()
+        run: |
+          {
+            echo '### Build errors (paste these when asking for a fix)'
+            echo '```'
+            grep -E '^e: |error:|What went wrong|FAILED' -A2 build.log | head -80 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Android lint (informational, never blocks the build)
+        continue-on-error: true
+        run: gradle -p android --no-daemon :app:lintDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
@@ -65,4 +98,13 @@ jobs:
           name: B-Link-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload lint report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: B-Link-lint-report
+          path: android/app/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
           retention-days: 14

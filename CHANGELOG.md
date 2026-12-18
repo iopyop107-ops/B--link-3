@@ -1,3 +1,31 @@
+# B-Link Nova 0.9.1-dev — Interactive, organised UI and audit fixes
+
+- Android sender: new status card with colour-coded states (ready / connecting / live / warning), pulsing live indicator and progress bar while connecting; encoder statistics moved to a small secondary line.
+- Home screen: two gradient task cards with icons, summary chips for current video/audio/control settings (tap to edit), numbered quick-start steps, staggered entrance animation, press feedback and haptic tick.
+- Settings are split into four tabs (video, audio, control, connection). Remote-control tab shows live status of the accessibility service and the optional keyboard.
+- Video and audio quality choices are now saved immediately instead of only when a session starts.
+- Fix: `android:supportsRtl="true"` was missing, so the layout was forced left-to-right. Added.
+- Fix: edge-to-edge system-bar insets (Android 15 / targetSdk 35) handled on sender and receiver screens.
+- Fix: added `POST_NOTIFICATIONS` and a one-time request so the "stop sharing" notification is visible on Android 13+.
+- Fix: capture notification is Arabic, opens the app when tapped and uses a sharing-style status icon.
+- Fix: re-opening or rotating the app during a session now shows the running state and the stop button (service exposes `isActive` / `lastStatus`).
+- Receiver screen: RTL header, system-bar insets and larger secondary text.
+- Plain-language names for video/audio quality presets.
+- Capture service holds a bounded partial wake lock during a session (released on teardown) and reports "previous session is still closing" instead of silently ignoring a quick restart.
+- Receiver: when a sender connects, the phone screen now opens in a full-screen immersive viewer (system bars hidden, whole picture fitted without cropping or stretching, orientation follows the video, survives rotation). A ☰ button or Back opens a menu (leave full screen, toggle touch control, mute, disconnect).
+- Receiver decoder: bounded waits for input/output buffers so a frame is shown immediately (and a static screen is not left stuck inside the codec), three-frame queue, high operating-rate hint, format-change handling.
+- Sender encoder: real-time priority, operating rate, no B-frames (API 29+) and repeat-previous-frame so static screens stay fresh.
+- Desktop: optional validated hardware H.264 encoder for PC-to-phone sending (`BLINK_ENCODER=auto`), always falling back to libx264.
+- Receiver: if UDP port 47000 is busy it binds the next free port (up to 47009); the QR code and discovery advertise the port actually bound. New colour-coded live state card (waiting / connected / reconnecting / disconnected).
+- Sender: rotating the phone during a session rebuilds the encoder at the new aspect ratio and re-points the existing virtual display (not applied while recording MP4, which cannot change size). Stale callbacks from a replaced encoder are ignored.
+- UI quality: new `tests/android/ui_quality_test.py` checks WCAG contrast, minimum text size, 48 dp touch targets, image descriptions and Arabic-only status messages. It found and fixed low-contrast gradient/accent buttons, 11 sp text, 44 dp buttons and English status/error messages shown in the Arabic UI.
+- Cards use a subtle outline and larger radius on both screens.
+- Viewer: optional statistics overlay (resolution, FPS, Mbps, on-device decode time, dropped frames) and a screenshot action (PixelCopy; saved to Pictures/B-Link, no storage permission needed).
+- Quick Settings tile "إرسال شاشة B-Link" opens the QR scanner in one tap (MainActivity is now singleTop).
+- Icons: emoji replaced by vector drawables (send, receive, sliders, back, chevron, help, video, audio, control, QR, menu), tinted in code and mirrored automatically in RTL; tabs and summary chips show icons.
+- CI: `static-checks` job runs both Android test suites before the build; build errors are summarised in the run summary; lint report uploaded; PR template with a UI checklist; `docs/UI_DESIGN_SYSTEM.md`.
+- Bumped Android versionCode to 19 and versionName to 0.9.1-ui-dev.
+
 # B-Link Nova 0.9.0-dev — Product identity and UX refresh
 
 - Introduced the B-Link Nova product name and shared app mark across Android and desktop.
