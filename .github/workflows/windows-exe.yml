@@ -1,0 +1,116 @@
+name: Build B-Link Windows desktop app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-exe-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Package Windows x64 desktop app
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Set up vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgJsonGlob: 'desktop/vcpkg.json'
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: choco install ffmpeg --yes --no-progress
+
+      - name: Build native transport
+        shell: pwsh
+        run: |
+          cmake -S desktop -B desktop/build `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static `
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build desktop/build --config Release --parallel 2
+          if (-not (Test-Path desktop/build/Release/blink.exe)) {
+            throw "Native blink.exe was not produced."
+          }
+
+      - name: Install Python app and packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r desktop/requirements.txt pyinstaller==6.14.2
+
+      - name: Run desktop contract tests
+        run: |
+          python tests/desktop/desktop_media_command_test.py
+          python tests/desktop/remote_input_protocol_test.py
+          python tests/desktop/remote_input_pipe_test.py
+          python tests/desktop/remote_input_controller_test.py
+          python tests/desktop/viewer_session_test.py
+          python tests/desktop/brand_ui_test.py
+          python tests/desktop/arabic_layout_test.py
+          python -m py_compile desktop/app.py
+
+      - name: Package desktop app and its runtime tools
+        shell: pwsh
+        run: |
+          $ffmpegPath = (Get-Command ffmpeg.exe).Source
+          $ffmpegDir = Split-Path $ffmpegPath
+          New-Item -ItemType Directory -Force desktop/package/bin | Out-Null
+          Copy-Item desktop/build/Release/blink.exe desktop/package/bin/
+          Copy-Item $ffmpegPath desktop/package/bin/ffmpeg.exe
+          $ffplayPath = Join-Path $ffmpegDir "ffplay.exe"
+          if (Test-Path $ffplayPath) {
+            Copy-Item $ffplayPath desktop/package/bin/
+          }
+          Get-ChildItem $ffmpegDir -Filter "*.dll" | Copy-Item -Destination desktop/package/bin/
+
+          python -m PyInstaller `
+            --noconfirm `
+            --clean `
+            --windowed `
+            --name B-Link-Nova `
+            --icon desktop/assets/b-link-nova.ico `
+            --add-data "desktop/assets;assets" `
+            --add-binary "desktop/package/bin;bin" `
+            --collect-all zeroconf `
+            --collect-all qrcode `
+            --collect-all PIL `
+            --collect-all arabic_reshaper `
+            --collect-all bidi `
+            desktop/app.py
+
+          $required = @(
+            "dist/B-Link-Nova/B-Link-Nova.exe",
+            "dist/B-Link-Nova/_internal/bin/blink.exe",
+            "dist/B-Link-Nova/_internal/bin/ffmpeg.exe",
+            "dist/B-Link-Nova/_internal/assets/b-link-nova-mark.png",
+            "dist/B-Link-Nova/_internal/assets/b-link-nova.ico"
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) {
+              throw "Packaged app is missing required file: $path"
+            }
+          }
+          ffmpeg -version | Select-Object -First 1
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Compress-Archive -Path "dist/B-Link-Nova/*" `
+            -DestinationPath "artifacts/B-Link-Nova-Windows-x64.zip" -Force
+
+      - name: Upload Windows app
+        uses: actions/upload-artifact@v7
+        with:
+          name: B-Link-Nova-Windows-x64
+          path: artifacts/B-Link-Nova-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14

@@ -61,6 +61,8 @@ $env:VCPKG_ROOT = "C:\path\to\vcpkg"
 
 ثم شغّل `desktop\run.bat`. اسمح لـ B-Link وFFmpeg عبر Windows Defender Firewall على الشبكات الخاصة، خصوصاً UDP 47000.
 
+لبناء حزمة Windows جاهزة من GitHub، شغّل يدوياً سير العمل **Build B-Link Windows desktop app** من تبويب Actions، ثم نزّل artifact باسم `B-Link-Nova-Windows-x64`. فك ضغط الملف وشغّل `B-Link-Nova.exe` من المجلد المستخرج؛ يحتوي المجلد على النواة وFFmpeg واعتماديات الواجهة، لذا لا تنقل ملف EXE وحده. يلزم السماح باتصال UDP 47000 على الشبكة الخاصة لاستخدام البث.
+
 ### macOS
 
 ```sh

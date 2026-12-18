@@ -150,6 +150,18 @@ def private_ipv4() -> str | None:
 
 
 def find_binary(name: str) -> str | None:
+    executable = name
+    if os.name == "nt" and not executable.lower().endswith(".exe"):
+        executable += ".exe"
+    bundle_roots = []
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if bundle_root:
+        bundle_roots.append(Path(bundle_root))
+    bundle_roots.append(Path(__file__).resolve().parent)
+    for root in bundle_roots:
+        bundled = root / "bin" / executable
+        if bundled.is_file():
+            return str(bundled)
     return shutil.which(name)
 
 
